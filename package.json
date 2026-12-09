@@ -8,7 +8,9 @@
   "scripts": {
     "lint": "pnpm --filter @sia/web lint && pnpm --filter @sia/contracts lint",
     "typecheck": "pnpm --filter @sia/web typecheck && pnpm --filter @sia/contracts typecheck",
-    "contract:check": "pnpm --filter @sia/contracts check"
+    "contract:check": "pnpm --filter @sia/contracts check",
+    "qa:smoke": "playwright test --project=smoke",
+    "qa:e2e": "playwright test --project=staging"
   },
   "pnpm": {
     "overrides": {
@@ -16,6 +18,7 @@
     }
   },
   "devDependencies": {
+    "@playwright/test": "1.65.2",
     "openapi-typescript": "^7.12.0"
   }
 }

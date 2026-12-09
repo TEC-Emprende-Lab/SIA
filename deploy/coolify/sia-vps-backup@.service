@@ -1,0 +1,21 @@
+[Unit]
+Description=SIA encrypted backups on VPS (%i)
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/sia-backup/sia-backup-vps %i
+StateDirectory=sia-backup
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=45min
+LimitCORE=0
+LimitFSIZE=512M
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict

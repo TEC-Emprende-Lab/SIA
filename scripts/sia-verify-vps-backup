@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+environment=${1:-}
+case "$environment" in
+  staging|production) ;;
+  *) printf 'Uso: %s {staging|production} DIRECTORIO_CIFRADO\n' "$0" >&2; exit 2 ;;
+esac
+scripts=$(cd -- "$(dirname -- "$0")" && pwd)
+keyhome="${XDG_DATA_HOME:-$HOME/.local/share}/sia/vps-backup-key"
+cd -- "${2:?Indicá el directorio cifrado de la copia.}"
+
+sums=$(sha256sum postgresql.pgdump.gpg garage.jsonl.gpg)
+if [[ "$sums" != "$(< SHA256SUMS)" ]]; then
+  echo 'SIA backup: las sumas de los dos archivos cifrados no coinciden.' >&2
+  exit 1
+fi
+
+read_key() {
+  /usr/bin/python3 - <<'PY'
+import sys
+import gi
+
+gi.require_version("Secret", "1")
+from gi.repository import Secret
+
+schema = Secret.Schema.new("app.neuroboard.sia", Secret.SchemaFlags.NONE,
+                           {"service": Secret.SchemaAttributeType.STRING})
+password = Secret.password_lookup_sync(schema, {"service": "vps-backup-recipient"}, None)
+if not password:
+    sys.exit("Falta la frase de paso vps-backup-recipient en el llavero local.")
+print(password)
+PY
+}
+
+decrypt() {
+  gpg --no-options --homedir "$keyhome" --batch --quiet --pinentry-mode loopback \
+    --passphrase-fd 3 --decrypt "$1" 3< <(read_key)
+}
+
+decrypt garage.jsonl.gpg | /usr/bin/python3 "$scripts/sia-backup-garage" verify-stream "$environment"
+decrypt postgresql.pgdump.gpg | bash "$scripts/sia-backup-postgres" verify-stream

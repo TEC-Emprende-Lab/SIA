@@ -70,17 +70,14 @@ async def get_entrepreneurship(db: AsyncSession, entrepreneurship_id: str) -> En
 async def list_entrepreneurships(
     db: AsyncSession, actor: User, limit: int = 50, offset: int = 0
 ) -> list[Entrepreneurship]:
+    from app.core.config import settings
+
+    query = select(Entrepreneurship)
+    if settings.excluded_fixture_project_ids:
+        query = query.where(Entrepreneurship.id.not_in(settings.excluded_fixture_project_ids))
+    query = query.order_by(Entrepreneurship.name, Entrepreneurship.id).limit(limit).offset(offset)
     if actor.role == "Coordinadora":
-        return list(
-            (
-                await db.scalars(
-                    select(Entrepreneurship)
-                    .order_by(Entrepreneurship.name, Entrepreneurship.id)
-                    .limit(limit)
-                    .offset(offset)
-                )
-            ).all()
-        )
+        return list((await db.scalars(query)).all())
     assignment = select(EntrepreneurshipAssignment.entrepreneurship_id).where(
         EntrepreneurshipAssignment.user_id == actor.id,
         EntrepreneurshipAssignment.role == actor.role,
@@ -96,13 +93,7 @@ async def list_entrepreneurships(
             ProgramCycleAssignment.revoked_at.is_(None),
         )
     )
-    query = (
-        select(Entrepreneurship)
-        .where(Entrepreneurship.id.in_(assignment.union(cycle_assignment)))
-        .order_by(Entrepreneurship.name, Entrepreneurship.id)
-        .limit(limit)
-        .offset(offset)
-    )
+    query = query.where(Entrepreneurship.id.in_(assignment.union(cycle_assignment)))
     return list((await db.scalars(query)).all())
 
 

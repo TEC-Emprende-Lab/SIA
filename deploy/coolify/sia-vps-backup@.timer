@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily SIA encrypted backups on VPS (%i)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

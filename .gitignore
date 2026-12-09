@@ -18,12 +18,15 @@ apps/web/.next/
 .venv/
 apps/**/.venv/
 infra/.data/
+.qa-auth/
+qa/artifacts/
 
 # Local configuration and logs
 .env
 .env.*
 !.env.example
 *.log
+/.playwright-mcp/
 
 # Operating system files
 .DS_Store

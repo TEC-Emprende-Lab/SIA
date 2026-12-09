@@ -1,3 +1,6 @@
+from uuid import UUID
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +23,12 @@ class Settings(BaseSettings):
     storage_secret_key: str = ""
     storage_region: str = "auto"
     storage_signed_url_seconds: int = 300
+    excluded_fixture_project_ids: frozenset[str] = frozenset()
+
+    @field_validator("excluded_fixture_project_ids")
+    @classmethod
+    def canonical_fixture_ids(cls, value: frozenset[str]) -> frozenset[str]:
+        return frozenset(str(UUID(project_id)) for project_id in value)
 
     model_config = SettingsConfigDict(env_file=".env", env_prefix="SIA_", extra="ignore")
 

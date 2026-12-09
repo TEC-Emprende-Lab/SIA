@@ -1,0 +1,95 @@
+#!/bin/sh
+set -eu
+
+# Install root-owned. Accept only the fixed environments from the SSH gate.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "$#" in
+  0) environment=staging ;;
+  1) environment=$1 ;;
+  *) exit 2 ;;
+esac
+case "$environment" in
+  staging)
+    api_prefix=f1nfyvhw74o1qqcwqbeorgf3
+    resources='^(f1nfyvhw74o1qqcwqbeorgf3-|mvqhh8jdb8mk9e825fghc2dj-|owjwggirh4v0o1grgbrb8qwc-|97j3gci0c2zfiijtslxz5rd7$|ltakrkxm9eob7a7htxmcyvbz$|garage-hf391dfdjy5u6zyijiwwndbr$)'
+    ;;
+  production)
+    api_prefix=evs5rurmjql3l0arm6yxezbw
+    resources='^(evs5rurmjql3l0arm6yxezbw-|pu4julgll7wkogfzuannckeo-|biznzgmweakhrtfdrsvwmrdf-|u8lyw5vf1unyhumoa8zgq55n$|xo6rmw5k33aid3mflzthwcmt$|garage-qnin2np2mnip1k3usk693bkn$)'
+    ;;
+  *) exit 2 ;;
+esac
+
+printf 'SIA %s · %s\n' "$environment" "$(date -u '+%F %T UTC')"
+docker ps --format '{{.Names}} {{.Image}} {{.Status}}' |
+  awk -v resources="$resources" '$1 ~ resources {print}'
+
+api=$(docker ps --format '{{.Names}}' | awk -v prefix="$api_prefix-" 'index($1,prefix)==1 {print}')
+test -n "$api"
+docker exec -i "$api" .venv/bin/python - "$environment" <<'PY'
+import asyncio
+import json
+import sys
+from contextlib import closing
+from urllib.request import urlopen
+
+import boto3
+from botocore.config import Config
+from redis import Redis
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from app.core.config import settings
+
+if settings.environment != sys.argv[1]:
+    raise SystemExit("La API no corresponde al ambiente solicitado")
+
+for route in ("healthz", "readyz"):
+    with urlopen(f"http://127.0.0.1:8000/{route}", timeout=4) as response:
+        print(f"API {route}: HTTP {response.status}")
+
+with urlopen("http://127.0.0.1:8000/openapi.json", timeout=4) as response:
+    paths = json.load(response)["paths"]
+    equipo = sum(
+        "get" in paths.get(route, {})
+        for route in (
+            "/entrepreneurships/{entrepreneurship_id}/assignments",
+            "/entrepreneurships/cycles/{cycle_id}/assignments",
+        )
+    )
+    print(f"API Equipo: {equipo}/2 consultas GET")
+
+async def revision():
+    engine = create_async_engine(
+        settings.database_url,
+        connect_args={"server_settings": {"default_transaction_read_only": "on", "statement_timeout": "4000"}},
+    )
+    try:
+        async with engine.connect() as connection:
+            return (await connection.execute(text("select version_num from alembic_version"))).scalar_one()
+    finally:
+        await engine.dispose()
+
+print(f"PostgreSQL: Alembic {asyncio.run(revision())}")
+with Redis.from_url(settings.redis_url, socket_timeout=4, socket_connect_timeout=4) as redis:
+    if not redis.ping():
+        raise SystemExit("Redis no respondió")
+    print("Redis: PONG")
+
+with closing(boto3.client(
+    "s3",
+    endpoint_url=settings.storage_endpoint,
+    aws_access_key_id=settings.storage_access_key,
+    aws_secret_access_key=settings.storage_secret_key,
+    region_name=settings.storage_region,
+    config=Config(connect_timeout=4, read_timeout=4, retries={"max_attempts": 0}, s3={"addressing_style": "path"}),
+)) as storage:
+    result = storage.head_bucket(Bucket=settings.storage_bucket)
+    print(f"Garage: HTTP {result['ResponseMetadata']['HTTPStatusCode']}")
+PY
+
+docker logs --tail 100 "$api" 2>&1 |
+  awk 'index($0, "\"event\":\"http_request\"") || /HTTP\/[0-9.]+[" ]+[0-9][0-9][0-9]/ {
+         n++; if ($0 ~ /"status":5[0-9][0-9]|HTTP\/[0-9.]+[" ]+5[0-9][0-9]/) errors++
+       }
+       END { printf "Logs de API: %d peticiones, %d respuestas 5xx en la muestra\n", n, errors }'

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+read_key() {
+  /usr/bin/python3 - <<'PY'
+import sys
+import gi
+
+gi.require_version("Secret", "1")
+from gi.repository import Secret
+
+schema = Secret.Schema.new(
+    "app.neuroboard.sia",
+    Secret.SchemaFlags.NONE,
+    {"service": Secret.SchemaAttributeType.STRING},
+)
+key = Secret.password_lookup_sync(schema, {"service": "postgres-backup"}, None)
+if not key:
+    sys.exit("Falta la clave postgres-backup en el llavero local de SIA.")
+print(key)
+PY
+}
+
+base="${XDG_DATA_HOME:-$HOME/.local/share}/sia/backups/postgresql"
+environment="${1:-}"
+case "$environment" in
+  staging|production) ;;
+  verify)
+    backup="${2:-}"
+    if [[ ! "$backup" =~ ^sia-(staging|production)-[0-9]{8}T[0-9]{6}Z\.pgdump\.gpg$ ]] ||
+      [[ ! -f "$base/$backup" || -L "$base/$backup" ]]; then
+      printf 'Indicá el nombre de una copia del directorio local de SIA.\n' >&2
+      exit 2
+    fi
+    gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 --decrypt "$base/$backup" \
+      3< <(read_key) | bash "$0" verify-stream
+    exit
+    ;;
+  verify-stream)
+    container=$(docker run -d --network none --tmpfs /var/lib/postgresql/data:rw,nosuid,nodev \
+      -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=sia_restore postgres:16-alpine \
+      postgres -c listen_addresses=)
+    trap 'docker rm -f -- "$container" >/dev/null' EXIT
+    for ((attempt = 0; attempt < 30; attempt++)); do
+      if docker exec "$container" sh -c 'test "$(cat /proc/1/comm)" = postgres && pg_isready -U postgres -d sia_restore' >/dev/null 2>&1; then
+        break
+      fi
+      sleep 1
+    done
+    docker exec -i "$container" pg_restore --exit-on-error --no-owner --no-acl -U postgres -d sia_restore
+    docker exec "$container" psql -X -v ON_ERROR_STOP=1 -U postgres -d sia_restore -c \
+      'select (select version_num from alembic_version) as revision, (select count(*) from information_schema.tables where table_schema = '\''public'\'') as tables;'
+    exit
+    ;;
+  *) printf 'Uso: %s {staging|production|verify ARCHIVO|verify-stream}\n' "$0" >&2; exit 2 ;;
+esac
+
+install -d -m 0700 "$base"
+target="$base/sia-$environment-$(date -u +%Y%m%dT%H%M%SZ).pgdump.gpg"
+partial=$(mktemp "$base/.postgres-$environment.XXXXXX")
+trap 'rm -f -- "$partial"' EXIT
+
+ssh -i "$HOME/.ssh/contabo_emprendelab" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+  -o BatchMode=yes -o ConnectTimeout=8 root@85.239.246.184 \
+  "sh -s -- $environment" < "$(dirname -- "$0")/sia-export-postgres" |
+  gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 \
+    --symmetric --output "$partial" 3< <(read_key)
+
+gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 --decrypt "$partial" \
+  3< <(read_key) | (pg_restore --list >/dev/null; cat >/dev/null)
+ln -- "$partial" "$target"
+sha256sum -- "$target"
