@@ -29,7 +29,7 @@ node --env-file="$HOME/.config/sia/staging-browser.env" \
 ```
 
 Si las variables ya están exportadas, basta `pnpm qa:e2e`. El escenario valida las tres
-identidades antes de crear los dos expedientes `[QA]`, con un nombre único por corrida.
+identidades antes de crear dos expedientes sintéticos, con un nombre único por corrida.
 Usa la interfaz para comprobar navegación al expediente autorizado y las rutas Web
 `/api/sia` para crear los registros y verificar sus respuestas reales. Cubre acceso y
 Equipo, avance y cronograma (US-PRO-001), devolución/validación con auditoría (US-PRO-002),
@@ -37,6 +37,12 @@ consulta financiera (parte de US-PRO-003), e informe trazable y PDF real (US-PRO
 certifica compras ni todo el programa. Los expedientes e historial sintético se conservan;
 la prueba revoca únicamente sus asignaciones en `finally`. Evitar ejecuciones locales
 concurrentes con el mismo juego de cuentas. No apunta a producción.
+
+La estación autorizada puede reutilizar los expedientes ya inventariados sin escribir:
+`SIA_FIXTURE_VERIFY=1 SIA_FIXTURE_MANIFEST=/ruta/privada/inventario.jsonl pnpm qa:e2e`.
+El archivo debe ser privado, pertenecer al operador y declarar `staging`. El modo
+inventario con escritura se reserva para la carga inicial y sus reanudaciones, no
+para pruebas de lectura habituales.
 
 ## GitHub y diagnóstico
 
