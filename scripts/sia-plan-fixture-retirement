@@ -1,0 +1,794 @@
+#!/usr/bin/env python3
+"""Plan y ensayo de retirada de fixtures de Prototipado desde una copia aislada."""
+
+import argparse
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import runpy
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from contextlib import contextmanager
+from graphlib import TopologicalSorter
+from pathlib import Path
+from uuid import UUID
+
+REPO = Path(__file__).resolve().parents[1]
+DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
+PG = ["-h", "/var/run/postgresql", "-U", "postgres", "-d", "sia_restore"]
+KEY_LOOKUP = """
+import gi
+gi.require_version("Secret", "1")
+from gi.repository import Secret
+schema = Secret.Schema.new("app.neuroboard.sia", Secret.SchemaFlags.NONE,
+                           {"service": Secret.SchemaAttributeType.STRING})
+print(Secret.password_lookup_sync(schema, {"service": "postgres-backup"}, None) or "")
+"""
+# Catálogo revisado: 39 tablas, 85 FK, incluidas las compuestas.
+SCHEMA_013 = "678f7078d0f817395519f22c02a47ee88c2751cb3f7f84b37be77b6104ce1670"
+
+# Una sola ruta de pertenencia por tabla. Se contrastan luego TODAS las FK entre
+# tablas de expediente, incluso las compuestas y las que no determinan pertenencia.
+OWNERS = {
+    "program_enrollments": ("entrepreneurship_id", "entrepreneurships", "id"),
+    "program_cycles": ("enrollment_id", "program_enrollments", "id"),
+    "entrepreneurship_assignments": ("entrepreneurship_id", "entrepreneurships", "id"),
+    "program_cycle_assignments": ("program_cycle_id", "program_cycles", "id"),
+    "ambitions": ("entrepreneurship_id", "entrepreneurships", "id"),
+    "cycle_canvases": ("cycle_id", "program_cycles", "id"),
+    "diagnostics": ("cycle_id", "program_cycles", "id"),
+    "objectives": ("cycle_id", "program_cycles", "id"),
+    "activities": ("cycle_id", "program_cycles", "id"),
+    "tracking_validations": ("cycle_id", "program_cycles", "id"),
+    "documents": ("entrepreneurship_id", "entrepreneurships", "id"),
+    "evidence_references": ("cycle_id", "program_cycles", "id"),
+    "evidence_folders": ("cycle_id", "program_cycles", "id"),
+    "evidence_placements": ("cycle_id", "program_cycles", "id"),
+    "meetings": ("cycle_id", "program_cycles", "id"),
+    "meeting_minutes": ("meeting_id", "meetings", "id"),
+    "agreements": ("meeting_id", "meetings", "id"),
+    "channels": ("entrepreneurship_id", "entrepreneurships", "id"),
+    "channel_messages": ("channel_id", "channels", "id"),
+    "chat_mentions": ("message_id", "channel_messages", "id"),
+    "chat_message_references": ("message_id", "channel_messages", "id"),
+    "chat_read_receipts": ("channel_id", "channels", "id"),
+    "alerts": ("entrepreneurship_id", "entrepreneurships", "id"),
+    "notifications": ("alert_id", "alerts", "id"),
+    "technical_reports": ("entrepreneurship_id", "entrepreneurships", "id"),
+    "finance_budget_items": ("cycle_id", "program_cycles", "id"),
+    "finance_purchases": ("cycle_id", "program_cycles", "id"),
+    "finance_attachments": ("purchase_id", "finance_purchases", "id"),
+    "finance_budget_changes": ("cycle_id", "program_cycles", "id"),
+    "finance_events": ("cycle_id", "program_cycles", "id"),
+    "finance_reconciliations": ("cycle_id", "program_cycles", "id"),
+}
+GLOBAL = {
+    "alembic_version", "audit_logs", "canvas_areas", "invitations", "job_queue",
+    "program_canvases", "users",
+}
+KEY_COLUMNS = {
+    "alembic_version": "version_num",
+    "cycle_canvases": "cycle_id",
+    "evidence_placements": "evidence_id",
+}
+OWNED = ("entrepreneurships", *OWNERS)
+FINANCE_HISTORY = tuple(table for table in OWNED if table.startswith("finance_"))
+DELETE_GUARDS = {
+    **dict.fromkeys(FINANCE_HISTORY, "finance_history"),
+    **dict.fromkeys(("activities", "ambitions", "diagnostics", "objectives"), "tracking_no_delete"),
+    **dict.fromkeys(("cycle_canvases", "evidence_references", "tracking_validations"), "tracking_immutable"),
+    **{table: f"{table}_history" for table in (
+        "agreements", "alerts", "channel_messages", "channels", "chat_mentions",
+        "chat_read_receipts", "meeting_minutes", "meetings", "notifications",
+    )},
+}
+UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+SCHEMA_QUERY = """
+WITH relations AS (
+    SELECT c.oid, n.nspname AS schema_name, c.relname AS name, c.relkind AS kind,
+           c.relrowsecurity AS rls
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+      AND c.relkind NOT IN ('i', 'I')
+), columns AS (
+    SELECT r.schema_name, r.name, a.attname, a.attnum, a.attnotnull,
+           format_type(a.atttypid, a.atttypmod) AS type,
+           pg_get_expr(d.adbin, d.adrelid) AS default_value
+    FROM relations r JOIN pg_attribute a ON a.attrelid = r.oid
+    LEFT JOIN pg_attrdef d ON d.adrelid = r.oid AND d.adnum = a.attnum
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+), constraints AS (
+    SELECT s.schema_name, s.name AS source, p.name AS parent, p.schema_name AS parent_schema,
+           c.conname AS name, c.contype AS kind, c.convalidated AS validated,
+           pg_get_constraintdef(c.oid) AS definition,
+           ARRAY(SELECT a.attname FROM unnest(c.conkey) WITH ORDINALITY k(num, pos)
+                 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.num
+                 ORDER BY k.pos) AS source_columns,
+           ARRAY(SELECT a.attname FROM unnest(c.confkey) WITH ORDINALITY k(num, pos)
+                 JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.num
+                 ORDER BY k.pos) AS parent_columns
+    FROM pg_constraint c JOIN relations s ON s.oid = c.conrelid
+    LEFT JOIN relations p ON p.oid = c.confrelid
+), triggers AS (
+    SELECT r.schema_name, r.name, tg.tgenabled, pg_get_triggerdef(tg.oid) AS definition
+    FROM relations r JOIN pg_trigger tg ON tg.tgrelid = r.oid WHERE NOT tg.tgisinternal
+), fk_triggers AS (
+    SELECT r.schema_name, r.name, c.conname, tg.tgenabled, count(*) AS quantity
+    FROM relations r JOIN pg_trigger tg ON tg.tgrelid = r.oid
+    JOIN pg_constraint c ON c.oid = tg.tgconstraint
+    WHERE tg.tgisinternal
+    GROUP BY r.schema_name, r.name, c.conname, tg.tgenabled
+), routines AS (
+    SELECT n.nspname AS schema_name, pg_get_functiondef(p.oid) AS definition
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND p.prokind <> 'a'
+), indexes AS (
+    SELECT r.schema_name, r.name, pg_get_indexdef(i.indexrelid) AS definition,
+           i.indisvalid, i.indisready
+    FROM relations r JOIN pg_index i ON i.indrelid = r.oid
+), rules AS (
+    SELECT r.schema_name, r.name, pg_get_ruledef(w.oid) AS definition, w.ev_enabled
+    FROM relations r JOIN pg_rewrite w ON w.ev_class = r.oid
+), event_triggers AS (
+    SELECT evtname, evtevent, evtenabled, evttags, evtfoid::regprocedure::text AS handler
+    FROM pg_event_trigger
+)
+SELECT json_build_object(
+    'revision', (SELECT json_agg(version_num ORDER BY version_num) FROM public.alembic_version),
+    'relations', (SELECT json_agg(to_jsonb(r) - 'oid' ORDER BY schema_name, name) FROM relations r),
+    'columns', (SELECT json_agg(c ORDER BY schema_name, name, attnum) FROM columns c),
+    'constraints', (SELECT json_agg(c ORDER BY schema_name, source, name) FROM constraints c),
+    'triggers', (SELECT json_agg(t ORDER BY schema_name, name, definition) FROM triggers t),
+    'fk_triggers', (SELECT json_agg(t ORDER BY schema_name, name, conname, tgenabled) FROM fk_triggers t),
+    'routines', (SELECT json_agg(r ORDER BY schema_name, definition) FROM routines r),
+    'indexes', (SELECT json_agg(i ORDER BY schema_name, name, definition) FROM indexes i),
+    'rules', (SELECT json_agg(w ORDER BY schema_name, name, definition) FROM rules w),
+    'event_triggers', (SELECT json_agg(e ORDER BY evtname) FROM event_triggers e)
+);
+"""
+
+
+class Blocked(Exception):
+    """Datos insuficientes o fuera de alcance."""
+
+
+def check_private(stream, label):
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Blocked(f"{label}: se requiere un archivo regular privado del operador (modo 0600).")
+
+
+@contextmanager
+def private_file(path, label):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        check_private(stream, label)
+        yield stream
+
+
+def unique_fields(pairs):
+    record = {}
+    for key, value in pairs:
+        if key in record:
+            raise ValueError("campo repetido")
+        record[key] = value
+    return record
+
+
+def manifest(path, environment):
+    records = {}
+    additional = {
+        "project": {"name"},
+        "cycle": {"projectId", "enrollmentId"},
+        "report-draft": {"cycleId"},
+        "report-approved": {"cycleId"},
+        "document": {"projectId"},
+        "identity": {"role"},
+    }
+    base_fields = {"environment", "synthetic", "type", "id"}
+    with private_file(path, "Manifiesto") as stream:
+        lines = stream.readlines()
+    for line_no, line in enumerate(lines, 1):
+        try:
+            record = json.loads(line, object_pairs_hook=unique_fields)
+            kind, row_id = record["type"], record["id"]
+            if record["environment"] != environment or record["synthetic"] is not True:
+                raise ValueError
+            if set(record) - base_fields - additional[kind]:
+                raise ValueError
+            for key in ({"id", "projectId", "enrollmentId", "cycleId"} & record.keys()):
+                if str(UUID(record[key])) != record[key]:
+                    raise ValueError
+            if "name" in record and not isinstance(record["name"], str):
+                raise ValueError
+            if "role" in record and record["role"] not in ("Coordinadora", "Gestor", "Emprendedor"):
+                raise ValueError
+            previous = records.get(row_id)
+            if previous:
+                if kind != "report-approved" or previous["type"] != "report-draft":
+                    raise ValueError
+                earlier_cycle = previous.get("cycleId")
+                if earlier_cycle and record.get("cycleId", earlier_cycle) != earlier_cycle:
+                    raise ValueError
+                record = {**previous, **record}
+            records[row_id] = record
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise Blocked(f"Registro inválido en la línea {line_no} del manifiesto.") from None
+    if not all(any(r["type"] == kind for r in records.values()) for kind in ("project", "cycle")):
+        raise Blocked("El manifiesto requiere al menos un proyecto y un ciclo.")
+    return records
+
+
+def command(args, **kwargs):
+    return subprocess.run(
+        args, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kwargs
+    ).stdout
+
+
+@contextmanager
+def restore(backup):
+    key = command(["/usr/bin/python3", "-c", KEY_LOOKUP])
+    if not key.strip():
+        raise Blocked("Falta la clave postgres-backup en el llavero local.")
+    container = command([
+        *DOCKER, "run", "-d", "--pull=never", "--network=none",
+        "--tmpfs", "/var/lib/postgresql/data:rw,nosuid,nodev",
+        "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_DB=sia_restore",
+        "postgres:16-alpine", "postgres", "-c", "listen_addresses=",
+    ]).decode().strip()
+    try:
+        config, = json.loads(command([*DOCKER, "inspect", "--type", "container", container]))
+        host = config["HostConfig"]
+        if (
+            config["Id"] != container or host["NetworkMode"] != "none"
+            or host["Privileged"] or host["PortBindings"]
+            or host["Binds"] or host["VolumesFrom"]
+            or set(host["Tmpfs"] or {}) != {"/var/lib/postgresql/data"}
+            or any(m["Type"] != "tmpfs" for m in config["Mounts"])
+        ):
+            raise Blocked("Docker no confirmó el aislamiento de la restauración.")
+        for _ in range(30):
+            try:
+                command([
+                    *DOCKER, "exec", container, "sh", "-c",
+                    'test "$(cat /proc/1/comm)" = postgres && pg_isready -d sia_restore',
+                ])
+                break
+            except subprocess.CalledProcessError:
+                time.sleep(1)
+        else:
+            raise Blocked("PostgreSQL temporal no arrancó.")
+        garage_helper = runpy.run_path(str(REPO / "scripts/sia-backup-garage"))
+        with private_file(backup, "PostgreSQL") as archive:
+            with garage_helper["gpg"](key.decode().strip(), ["--decrypt"], stdin=archive,
+                                      stdout=subprocess.PIPE) as decrypt:
+                try:
+                    command([
+                        *DOCKER, "exec", "-i", container, "pg_restore", *PG,
+                        "--exit-on-error", "--no-owner", "--no-acl",
+                    ], stdin=decrypt.stdout)
+                finally:
+                    decrypt.stdout.close()
+                if decrypt.wait():
+                    raise Blocked("No se pudo verificar y descifrar la copia.")
+            archive.seek(0)
+            digest = hashlib.file_digest(archive, "sha256").hexdigest()
+        yield container, digest
+    finally:
+        command([*DOCKER, "rm", "-fv", "--", container])
+
+
+def psql(container, sql, *, read_only=True):
+    mode = "on" if read_only else "off"
+    return command([
+        *DOCKER, "exec", "-i", "-e",
+        f"PGOPTIONS=-c default_transaction_read_only={mode} -c statement_timeout=30000",
+        container, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", *PG,
+    ], input=sql.encode())
+
+
+def read_json(container, sql):
+    return json.loads(psql(container, sql))
+
+
+def scope_sql():
+    ctes = ["owned_entrepreneurships AS (SELECT *, id AS root FROM public.entrepreneurships)"]
+    for table, (column, parent, pk) in OWNERS.items():
+        ctes.append(
+            f"owned_{table} AS (SELECT child.*, parent.root FROM public.{table} child "
+            f"JOIN owned_{parent} parent ON child.{column} = parent.{pk})"
+        )
+    return "WITH " + ",\n".join(ctes)
+
+
+def fk_check(fk, owned):
+    source, parent = fk["source"], fk["parent"]
+    if source not in owned or parent not in owned:
+        if parent in owned:
+            raise Blocked("Hay una FK sin ruta de pertenencia revisada.")
+        return None
+    join = " AND ".join(
+        f's."{left}" = p."{right}"'
+        for left, right in zip(fk["source_columns"], fk["parent_columns"], strict=True)
+    )
+    return f"SELECT s.root, p.root FROM owned_{source} s JOIN owned_{parent} p ON {join}"
+
+
+def sql_ids(records, *kinds):
+    # manifest() solo admite UUID canónicos: contenido seguro como literal SQL.
+    return ", ".join(f"'{r['id']}'" for r in records.values() if r["type"] in kinds) or "NULL"
+
+
+def verified_schema(container):
+    schema = read_json(container, SCHEMA_QUERY)
+    fingerprint = hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
+    tables = {r["name"] for r in schema["relations"] if r["schema_name"] == "public"}
+    if schema["revision"] != ["013"] or tables != set(OWNED) | GLOBAL or fingerprint != SCHEMA_013:
+        raise Blocked(f"Esquema/FK sin revisión para retirada (huella {fingerprint}).")
+    return schema
+
+
+def snapshot(container, records, schema):
+    owned = set(OWNED)
+    fks = [c for c in schema["constraints"] if c["kind"] == "f"]
+    edges = [edge for fk in fks if (edge := fk_check(fk, owned))]
+    chat_targets = " UNION ALL ".join(
+        f"SELECT '{kind}' AS kind, id, root, cycle_id FROM owned_{table}"
+        for kind, table in (("objective", "objectives"), ("activity", "activities"))
+    )
+
+    roots = sql_ids(records, "project")
+    cycles = sql_ids(records, "cycle")
+    reports = sql_ids(records, "report-draft", "report-approved")
+    documents = sql_ids(records, "document")
+    users = sql_ids(records, "identity")
+    identity_edges = [
+        f'SELECT FROM owned_{fk["source"]} WHERE "{fk["source_columns"][0]}" IN ({users}) '
+        f"AND root NOT IN ({roots})"
+        for fk in fks if fk["parent"] == "users" and fk["source"] in owned
+    ]
+    return read_json(container, scope_sql() + f"""
+        , edges(source, target) AS ({" UNION ALL ".join(edges)})
+        , chat_targets AS ({chat_targets})
+        , garage AS (
+            SELECT root, 'documents' AS source, id, storage_key AS key FROM owned_documents
+            UNION ALL
+            SELECT root, 'technical_reports', id, pdf_storage_key FROM owned_technical_reports
+            WHERE pdf_storage_key IS NOT NULL
+        )
+        , assignments AS (
+            SELECT root, id, 'project' AS scope_type, entrepreneurship_id AS scope_id, role
+            FROM owned_entrepreneurship_assignments WHERE revoked_at IS NULL
+            UNION ALL
+            SELECT root, id, 'cycle', program_cycle_id, role
+            FROM owned_program_cycle_assignments WHERE revoked_at IS NULL
+        )
+        SELECT json_build_object(
+            'projects', ARRAY(SELECT id FROM owned_entrepreneurships WHERE id IN ({roots}) ORDER BY id),
+            'enrollments', ARRAY(SELECT id FROM owned_program_enrollments
+                                  WHERE root IN ({roots}) ORDER BY id),
+            'cycles', ARRAY(SELECT to_jsonb(c) FROM (
+                SELECT c.id, c.root, c.enrollment_id, e.program FROM owned_program_cycles c
+                JOIN public.program_enrollments e ON e.id = c.enrollment_id
+                WHERE c.root IN ({roots}) OR c.id IN ({cycles}) ORDER BY c.id
+            ) c),
+            'reports', ARRAY(SELECT to_jsonb(r) FROM (
+                SELECT id, root, cycle_id, status FROM owned_technical_reports
+                WHERE id IN ({reports}) ORDER BY id
+            ) r),
+            'assignments', ARRAY(SELECT to_jsonb(a) - 'root' FROM assignments a
+                                 WHERE root IN ({roots}) ORDER BY scope_type, scope_id, id),
+            'garage', ARRAY(SELECT to_jsonb(g) FROM garage g
+                            WHERE root IN ({roots}) ORDER BY source, id),
+            'documents', ARRAY(SELECT json_build_object('id', id, 'root', root)
+                               FROM owned_documents WHERE id IN ({documents}) ORDER BY id),
+            'identities', ARRAY(SELECT json_build_object('id', id, 'role', role)
+                                FROM public.users WHERE id IN ({users}) ORDER BY id),
+            'outside_identity_references', EXISTS({" UNION ALL ".join(identity_edges)}),
+            'crossed', EXISTS(SELECT FROM edges WHERE source IS DISTINCT FROM target
+                              AND (source IN ({roots}) OR target IN ({roots})))
+                       OR EXISTS(SELECT FROM owned_chat_message_references s
+                                 LEFT JOIN chat_targets p ON (s.kind, s.target_id) = (p.kind, p.id)
+                                 WHERE (s.root IN ({roots}) OR p.root IN ({roots}))
+                                   AND (s.root, s.cycle_id) IS DISTINCT FROM (p.root, p.cycle_id))
+                       OR EXISTS(SELECT FROM garage a JOIN garage b ON a.key = b.key
+                                 WHERE a.root IN ({roots}) AND a.root <> b.root)
+        );
+    """)
+
+
+def retirement(records, data):
+    ids = {
+        kind: {row_id for row_id, r in records.items() if r["type"] == kind}
+        for kind in ("project", "cycle")
+    }
+    if set(data["projects"]) != ids["project"]:
+        raise Blocked("Falta un proyecto raíz en la copia.")
+    if {c["id"] for c in data["cycles"]} != ids["cycle"]:
+        raise Blocked("Los ciclos del manifiesto no coinciden con los de los proyectos.")
+    cycles = {c["id"]: c for c in data["cycles"]}
+    if (
+        {c["root"] for c in cycles.values()} != ids["project"]
+        or {c["enrollment_id"] for c in cycles.values()} != set(data["enrollments"])
+    ):
+        raise Blocked("Hay un ciclo externo o una inscripción sin ciclo inventariado.")
+    for cycle_id, cycle in cycles.items():
+        entry = records[cycle_id]
+        if (
+            cycle["program"] != "Prototipado"
+            or entry.get("projectId", cycle["root"]) != cycle["root"]
+            or entry.get("enrollmentId", cycle["enrollment_id"]) != cycle["enrollment_id"]
+        ):
+            raise Blocked("El programa, proyecto o inscripción de un ciclo no coincide.")
+    reports = {row_id for row_id, r in records.items() if r["type"].startswith("report-")}
+    if {r["id"] for r in data["reports"]} != reports:
+        raise Blocked("Falta un informe inventariado en la copia.")
+    report_status = {"report-draft": "borrador", "report-approved": "aprobado"}
+    for report in data["reports"]:
+        entry = records[report["id"]]
+        cycle = cycles.get(report["cycle_id"])
+        if (
+            report["status"] != report_status[entry["type"]]
+            or not cycle or report["root"] != cycle["root"]
+            or entry.get("cycleId", cycle["id"]) != cycle["id"]
+        ):
+            raise Blocked("El estado o el ciclo de un informe inventariado no coincide.")
+    ids_by_type = {
+        kind: {row_id for row_id, r in records.items() if r["type"] == kind}
+        for kind in ("document", "identity")
+    }
+    if {r["id"] for r in data["documents"]} != ids_by_type["document"] or any(
+        r["root"] not in ids["project"]
+        or records[r["id"]].get("projectId", r["root"]) != r["root"]
+        for r in data["documents"]
+    ):
+        raise Blocked("Un documento inventariado no pertenece al emprendimiento declarado.")
+    if {r["id"] for r in data["identities"]} != ids_by_type["identity"] or any(
+        records[r["id"]].get("role", r["role"]) != r["role"]
+        or r["role"] not in ("Coordinadora", "Gestor", "Emprendedor")
+        for r in data["identities"]
+    ):
+        raise Blocked("Una identidad inventariada no existe o su rol no coincide.")
+    if data["outside_identity_references"]:
+        raise Blocked("Una identidad inventariada tiene vínculos a expedientes fuera del manifiesto.")
+    if data["crossed"]:
+        raise Blocked("Hay una relación cruzada entre expedientes o una clave Garage compartida.")
+
+    for assignment in data["assignments"]:
+        if assignment["role"] not in {"Gestor", "Emprendedor"}:
+            raise Blocked("Rol de asignación incompatible con la revocación nativa.")
+        scope = "/cycles/" if assignment["scope_type"] == "cycle" else "/"
+        yield {
+            "type": "assignment-revocation", "method": "DELETE",
+            "path": f"/entrepreneurships{scope}{assignment['scope_id']}/assignments/{assignment['id']}",
+            **assignment,
+        }
+    for obj in data["garage"]:
+        yield {"type": "garage-key", **obj}
+    for identity in data["identities"]:
+        yield {"type": "identity-retained", **identity}
+
+
+def private_output(path, rows):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as stream:
+        for record in rows:
+            print(json.dumps(record, ensure_ascii=False), file=stream)
+        stream.flush()
+        os.link(stream.name, path)
+
+
+def raw_rows(tables, *, scoped=False):
+    queries = []
+    for table in sorted(tables):
+        key = KEY_COLUMNS.get(table, "id")
+        join = f"JOIN owned_{table} o ON o.{key} = t.{key}" if scoped else ""
+        root = "o.root" if scoped else "NULL::text"
+        queries.append(
+            f"SELECT '{table}' AS tbl, t.{key} AS id, {root} AS root, "
+            f"row_to_json(t)::text AS row FROM public.{table} t {join}"
+        )
+    return " UNION ALL ".join(queries)
+
+
+def preserved_history(container, records):
+    roots = sql_ids(records, "project")
+    return read_json(container, scope_sql() + f"""
+        , owned_rows AS ({raw_rows(OWNED, scoped=True)})
+        , selected AS (SELECT tbl, id, root, row FROM owned_rows WHERE root IN ({roots}))
+        , links AS (
+            SELECT t.tbl, t.id, t.root, lower(m[1]) AS target
+            FROM owned_rows t
+            CROSS JOIN LATERAL regexp_matches(t.row, '{UUID_PATTERN}', 'gi') m
+        )
+        , historic AS (
+            SELECT t.tbl, t.id, t.row FROM ({raw_rows(("audit_logs", "job_queue"))}) t
+            WHERE EXISTS (
+                SELECT FROM regexp_matches(t.row, '{UUID_PATTERN}', 'gi') m
+                JOIN selected s ON lower(m[1]) = lower(s.id)
+            )
+        )
+        SELECT json_build_object(
+            'selected', ARRAY(SELECT to_json(s) FROM selected s ORDER BY tbl, id),
+            'historic', ARRAY(SELECT to_json(h) FROM historic h ORDER BY tbl, id),
+            'crossed', EXISTS(
+                SELECT FROM links l JOIN owned_rows p ON l.target = lower(p.id)
+                WHERE l.root <> p.root AND (l.root IN ({roots}) OR p.root IN ({roots}))
+            ),
+            'active_jobs', EXISTS(
+                SELECT FROM historic h JOIN public.job_queue j ON h.id = j.id
+                WHERE h.tbl = 'job_queue' AND j.status IN ('pending', 'claimed')
+            ),
+            'missing_pdf', EXISTS(
+                SELECT FROM owned_technical_reports
+                WHERE root IN ({roots}) AND status = 'aprobado'
+                  AND (NULLIF(pdf_storage_key, '') IS NULL OR pdf_generated_at IS NULL)
+            ),
+            'real_finance', EXISTS(
+                SELECT FROM owned_finance_purchases
+                WHERE root IN ({roots}) AND (
+                    status IN ('fundatec', 'executed') OR executed_on IS NOT NULL
+                    OR NULLIF(btrim(fundatec_number), '') IS NOT NULL
+                )
+            ) OR EXISTS(
+                SELECT FROM owned_finance_events
+                WHERE root IN ({roots}) AND action IN ('finance.register_fundatec', 'finance.execute')
+            ) OR EXISTS(SELECT FROM owned_finance_reconciliations WHERE root IN ({roots}))
+        );
+    """)
+
+
+def garage_objects(backup, environment, expected, implementation, key):
+    with private_file(backup, "Garage") as archive:
+        with implementation["gpg"](key, ["--decrypt"], stdin=archive,
+                                   stdout=subprocess.PIPE) as decrypt:
+            payload = decrypt.communicate()[0]
+            if decrypt.returncode:
+                raise Blocked("GPG no pudo autenticar la copia de Garage.")
+        archive.seek(0)
+        digest = hashlib.file_digest(archive, "sha256").hexdigest()
+    stream = io.BytesIO(payload)
+    implementation["restore"](stream, environment)
+    stream.seek(0)
+    header = json.loads(stream.readline())
+    objects = {}
+    for line in stream:
+        entry = json.loads(line)
+        if "object" in entry and entry["object"]["key"] in expected:
+            objects[entry["object"]["key"]] = entry
+    if objects.keys() != expected.keys():
+        raise Blocked(f"Faltan {len(expected.keys() - objects.keys())} claves en la copia de Garage.")
+    for name, validators in expected.items():
+        for size, is_pdf in validators:
+            entry = objects[name]
+            if size is not None and entry["object"]["size"] != size:
+                raise Blocked("El tamaño del objeto de Garage difiere del documento de SIA.")
+            if is_pdf and not base64.b64decode(entry["data"][:8]).startswith(b"%PDF-"):
+                raise Blocked("Un PDF de informe no contiene una cabecera PDF.")
+    return header, digest, list(objects.values())
+
+
+def delete_order(schema):
+    parents = {table: set() for table in OWNED}
+    for fk in schema["constraints"]:
+        source, parent = fk["source"], fk["parent"]
+        if fk["kind"] == "f" and parent in parents and source != parent:
+            parents[source].add(parent)
+    # Las autorreferencias se comprueban al final del DELETE de su tabla.
+    return list(reversed(list(TopologicalSorter(parents).static_order())))
+
+
+def verify_delete(container, schema, selected):
+    encoded = json.dumps(selected).encode().hex()
+    deletes = "\n".join(
+        f"DELETE FROM public.{table} WHERE {KEY_COLUMNS.get(table, 'id')} IN "
+        f"(SELECT id FROM pg_temp.selected WHERE tbl = '{table}');"
+        for table in delete_order(schema)
+    )
+    tables = {record["tbl"] for record in selected}
+    triggers = {
+        action: "\n".join(
+            f"ALTER TABLE public.{table} {action} TRIGGER {trigger};"
+            for table, trigger in DELETE_GUARDS.items() if table in tables
+        )
+        for action in ("DISABLE", "ENABLE")
+    }
+    all_rows = raw_rows(set(OWNED) | GLOBAL)
+    psql(container, f"""
+        BEGIN ISOLATION LEVEL SERIALIZABLE;
+        SET LOCAL lock_timeout = '2s';
+        SET CONSTRAINTS ALL IMMEDIATE;
+        DO $guard$
+        BEGIN
+            IF current_database() <> 'sia_restore' OR inet_server_addr() IS NOT NULL
+               OR current_setting('listen_addresses') <> ''
+               OR current_setting('session_replication_role') <> 'origin' THEN
+                RAISE EXCEPTION 'Not an isolated local restoration';
+            END IF;
+        END $guard$;
+        CREATE TEMP TABLE selected ON COMMIT DROP AS
+            SELECT * FROM jsonb_to_recordset(convert_from(decode('{encoded}', 'hex'), 'UTF8')::jsonb)
+            AS r(tbl text, id text, root text, row text);
+        ALTER TABLE pg_temp.selected ADD PRIMARY KEY (tbl, id);
+        CREATE TEMP TABLE baseline ON COMMIT DROP AS {all_rows};
+        DO $archive$
+        BEGIN
+            IF EXISTS (
+                SELECT tbl, id, row FROM pg_temp.selected
+                EXCEPT ALL SELECT tbl, id, row FROM pg_temp.baseline
+            ) THEN RAISE EXCEPTION 'Archive and SQL snapshot differ'; END IF;
+        END $archive$;
+        DO $finance$
+        BEGIN
+            IF EXISTS (SELECT FROM pg_temp.selected WHERE tbl = 'finance_events') THEN
+                BEGIN
+                    DELETE FROM public.finance_events WHERE id IN
+                        (SELECT id FROM pg_temp.selected WHERE tbl = 'finance_events');
+                    RAISE EXCEPTION 'Expected the finance history guard';
+                EXCEPTION WHEN raise_exception THEN
+                    IF SQLERRM <> 'Finance history cannot be deleted' THEN RAISE; END IF;
+                END;
+            END IF;
+        END $finance$;
+        {triggers["DISABLE"]}
+        {deletes}
+        {triggers["ENABLE"]}
+        SET CONSTRAINTS ALL IMMEDIATE;
+        CREATE TEMP TABLE remaining ON COMMIT DROP AS {all_rows};
+        CREATE TEMP TABLE expected ON COMMIT DROP AS
+            SELECT b.* FROM pg_temp.baseline b
+            WHERE NOT EXISTS (SELECT FROM pg_temp.selected s WHERE (s.tbl, s.id) = (b.tbl, b.id));
+        DO $proof$
+        BEGIN
+            IF EXISTS (
+                (SELECT * FROM pg_temp.expected EXCEPT ALL SELECT * FROM pg_temp.remaining)
+                UNION ALL
+                (SELECT * FROM pg_temp.remaining EXCEPT ALL SELECT * FROM pg_temp.expected)
+            ) THEN RAISE EXCEPTION 'Unexpected row change'; END IF;
+        END $proof$;
+        ROLLBACK;
+    """, read_only=False)
+
+
+def rehearse(container, args, backup_digest, schema, records, garage):
+    history = preserved_history(container, records)
+    if history["crossed"]:
+        raise Blocked("Hay referencias UUID cruzadas en datos o instantáneas de expedientes.")
+    if history["active_jobs"]:
+        raise Blocked("Hay tareas pendientes o reclamadas que referencian estos UUID.")
+    if history["missing_pdf"]:
+        raise Blocked("Hay un informe aprobado sin su PDF generado.")
+    if history["real_finance"]:
+        raise Blocked("Hay registros de ejecución, FUNDATEC o conciliación en el alcance.")
+    selected = history["selected"]
+    expected = {}
+    for record in selected:
+        row = json.loads(record["row"])
+        if record["tbl"] == "documents":
+            expected.setdefault(row["storage_key"], []).append((row["size"], False))
+        elif record["tbl"] == "technical_reports" and row["pdf_storage_key"]:
+            expected.setdefault(row["pdf_storage_key"], []).append((None, True))
+
+    implementation = runpy.run_path(str(REPO / "scripts/sia-backup-garage"))
+    try:
+        key = implementation["password"](args.environment)
+        header, digest, objects = garage_objects(garage, args.environment, expected, implementation, key)
+    except implementation["BackupError"] as error:
+        raise Blocked(str(error)) from None
+    bundle = [{
+        "type": "preservation", "format": "sia-fixture-retirement/1", "environment": args.environment,
+        "schema_sha256": SCHEMA_013, "postgres_backup": args.backup, "postgres_sha256": backup_digest,
+        "garage_backup": garage.name, "garage_sha256": digest, "garage_header": header,
+        "manifest": list(records.values()),
+    }]
+    bundle.extend({"type": "scoped-row", **r} for r in selected)
+    bundle.extend({"type": "retained-history", **r} for r in history["historic"])
+    bundle.extend({"type": "garage-object", **obj} for obj in objects)
+    payload = "".join(json.dumps(r, ensure_ascii=True) + "\n" for r in bundle).encode("ascii")
+    with tempfile.NamedTemporaryFile(dir=args.archive.parent) as encrypted:
+        with implementation["gpg"](key, ["--symmetric", "--cipher-algo", "AES256"],
+                                   stdin=subprocess.PIPE, stdout=encrypted) as encrypt:
+            encrypt.communicate(payload)
+            if encrypt.returncode:
+                raise Blocked("Falló el cifrado del archivo de preservación.")
+        os.fsync(encrypted.fileno())
+        encrypted.seek(0)
+        with implementation["gpg"](key, ["--decrypt"], stdin=encrypted, stdout=subprocess.PIPE) as decrypt:
+            recovered = decrypt.communicate()[0]
+            if decrypt.returncode or recovered != payload:
+                raise Blocked("No se recuperó íntegro el archivo de preservación.")
+        verify_delete(container, schema, selected)
+        if verified_schema(container) != schema or preserved_history(container, records) != history:
+            raise Blocked("El rollback no restauró el catálogo o el historial seleccionado.")
+        os.link(encrypted.name, args.archive)
+    return Counter(r["tbl"] for r in selected), len(history["historic"]), len(objects)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--environment", choices=("staging", "production"), default="staging")
+    parser.add_argument("manifest", type=Path, help="JSONL privado de fixtures")
+    parser.add_argument("backup", help="nombre de la copia cifrada local del ambiente")
+    parser.add_argument("--output", type=Path, help="nuevo JSONL privado junto al manifiesto")
+    parser.add_argument("--rehearse", action="store_true", help="ensayar DELETE y revertir en la copia")
+    parser.add_argument("--garage-backup", help="nombre de la copia cifrada local de Garage")
+    parser.add_argument("--archive", type=Path, help="nuevo paquete cifrado .jsonl.gpg junto al manifiesto")
+    args = parser.parse_args()
+    if args.rehearse and not (args.garage_backup and args.archive):
+        parser.error("--rehearse requiere --garage-backup y --archive")
+    if not args.rehearse and (args.garage_backup or args.archive):
+        parser.error("--garage-backup y --archive requieren --rehearse")
+    args.manifest = args.manifest.expanduser().absolute()
+    parent = args.manifest.parent.resolve()
+    info = parent.stat()
+    if parent.is_relative_to(REPO) or info.st_mode & 0o077 or info.st_uid != os.getuid():
+        raise Blocked("Usá un directorio privado propio fuera del repositorio (modo 0700).")
+    for option in ("output", "archive"):
+        path = getattr(args, option)
+        if path:
+            path = path.expanduser().absolute()
+            if path.parent.resolve() != parent or path.exists() or path.is_symlink():
+                raise Blocked("La salida debe ser un archivo nuevo junto al manifiesto.")
+            setattr(args, option, parent / path.name)
+    if args.archive and (not args.archive.name.endswith(".jsonl.gpg") or args.archive == args.output):
+        raise Blocked("El paquete debe ser un .jsonl.gpg distinto de la salida del plan.")
+    records = manifest(args.manifest, args.environment)
+    if not re.fullmatch(
+        rf"sia-{args.environment}-\d{{8}}T\d{{6}}Z\.pgdump\.gpg", args.backup, re.ASCII
+    ):
+        raise Blocked("Indicá una copia cifrada local del ambiente seleccionado.")
+    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    backup = base / "sia/backups/postgresql" / args.backup
+    if backup.is_symlink() or not backup.is_file():
+        raise Blocked("No existe esa copia en el directorio local de SIA.")
+    if args.rehearse:
+        if not re.fullmatch(
+            rf"sia-{args.environment}-\d{{8}}T\d{{12}}Z\.jsonl\.gpg", args.garage_backup, re.ASCII
+        ):
+            raise Blocked("Indicá una copia Garage cifrada local del ambiente seleccionado.")
+        garage = base / "sia/backups/garage" / args.environment / args.garage_backup
+    with restore(backup) as (container, digest):
+        schema = verified_schema(container)
+        data = snapshot(container, records, schema)
+        rows = list(retirement(records, data))
+        if args.rehearse:
+            counts, history, objects = rehearse(container, args, digest, schema, records, garage)
+    if args.output:
+        private_output(args.output, [
+            {"type": "retirement-plan", "environment": args.environment, "mode": "dry-run",
+             "backup": args.backup, "project_ids": data["projects"],
+             "cycle_ids": [c["id"] for c in data["cycles"]], "hard_delete": "blocked",
+             "isolated_rehearsal": "rolled-back" if args.rehearse else "not-run"},
+            *rows,
+        ])
+    print(
+        f"Plan: {len(data['projects'])} proyectos, {len(data['cycles'])} ciclos, "
+        f"{len(data['assignments'])} revocaciones previstas, "
+        f"{len(data['garage'])} claves Garage inventariadas. "
+        "La purga en bases activas está bloqueada."
+    )
+    if args.rehearse:
+        print(
+            f"Ensayo revertido: {sum(counts.values())} filas de {len(counts)} tablas, "
+            f"{history} filas históricas vinculadas y {objects} objetos preservados."
+        )
+
+
+if __name__ == "__main__":
+    def terminate(_signum, _frame):
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        main()
+    except Blocked as error:
+        sys.exit(f"Bloqueado: {error}")
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        sys.exit("Bloqueado: falló un archivo local, Docker, GPG o PostgreSQL.")

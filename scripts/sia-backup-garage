@@ -1,0 +1,309 @@
+#!/usr/bin/python3
+"""Stream and verify a private backup of the live objects in one SIA bucket."""
+
+import argparse
+import base64
+from datetime import UTC, datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shlex
+import socket
+import sqlite3
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
+
+
+HOST = "85.239.246.184"
+RESOURCES = {
+    "staging": ("f1nfyvhw74o1qqcwqbeorgf3", "garage-hf391dfdjy5u6zyijiwwndbr"),
+    "production": ("evs5rurmjql3l0arm6yxezbw", "garage-qnin2np2mnip1k3usk693bkn"),
+}
+LIMIT_BYTES = 16 * 1024 * 1024
+LIMIT_OBJECTS = 10_000
+FORMAT = "sia-garage/1"
+METADATA = (
+    "CacheControl", "ContentDisposition", "ContentEncoding", "ContentLanguage",
+    "ContentType", "Expires", "Metadata", "WebsiteRedirectLocation",
+)
+REMOTE = r"""
+set -eu
+environment=$1
+prefix=$2
+garage=$3
+api=$(docker ps --filter "name=$prefix" --format '{{.Names}}' | grep "^$prefix-")
+case "$api" in
+    *[!a-zA-Z0-9_.-]*) exit 1 ;;
+esac
+test -n "$api"
+labels=$(docker inspect --format '{{json .Config.Labels}}' "$garage")
+exec docker exec -i -e GARAGE_LABELS="$labels" "$api" .venv/bin/python - export "$environment"
+"""
+
+
+class BackupError(Exception):
+    """An error with a message safe for logs."""
+
+
+def require(condition, message):
+    if not condition:
+        raise BackupError(message)
+
+
+def encode(record):
+    return json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def emit(record):
+    sys.stdout.buffer.write(encode(record))
+
+
+def export(environment):
+    import boto3
+    from botocore.config import Config
+    from botocore.exceptions import ClientError
+    from app.core.config import settings
+
+    require(settings.environment == environment, "La API no corresponde al ambiente solicitado.")
+    endpoint = urlsplit(settings.storage_endpoint)
+    labels = json.loads(os.environ["GARAGE_LABELS"])
+    require(endpoint.scheme == "https" and any(
+        f"Host(`{endpoint.hostname}`)" in value or endpoint.hostname == value
+        for key, value in labels.items() if key.startswith(("traefik.http.routers.", "caddy"))
+    ), "La ruta S3 no corresponde al Garage esperado.")
+    addresses = {entry[4][0] for entry in socket.getaddrinfo(endpoint.hostname, endpoint.port)}
+    require(addresses == {HOST}, "El endpoint S3 no resuelve exclusivamente al VPS esperado.")
+    bucket = settings.storage_bucket
+    client = boto3.client(
+        "s3", endpoint_url=settings.storage_endpoint, region_name=settings.storage_region,
+        aws_access_key_id=settings.storage_access_key,
+        aws_secret_access_key=settings.storage_secret_key,
+        config=Config(s3={"addressing_style": "path"}, connect_timeout=5, read_timeout=30),
+    )
+    require(not client.get_bucket_versioning(Bucket=bucket).get("Status"),
+            "El bucket tiene o tuvo versionado; se requiere un procedimiento que incluya versiones.")
+
+    def inventory():
+        objects = {}
+        size_total = 0
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket):
+            for item in page.get("Contents", []):
+                key = item["Key"]
+                require(key not in objects, "El inventario cambió durante el listado.")
+                objects[key] = (item["Size"], item["ETag"], item["LastModified"])
+                size_total += item["Size"]
+                require(len(objects) <= LIMIT_OBJECTS and size_total <= LIMIT_BYTES,
+                        "El bucket supera el límite de 10.000 objetos o 16 MiB de esta copia.")
+        return objects
+
+    before = inventory()
+    emit({"format": FORMAT, "environment": environment, "bucket": bucket})
+    manifest = hashlib.sha256()
+    total = 0
+    missing_tags = 0
+    for key, (size, etag, modified) in sorted(before.items()):
+        response = client.get_object(Bucket=bucket, Key=key, IfMatch=etag)
+        with response["Body"] as stream:
+            # HTTP dates have second precision, whereas the listing may include milliseconds.
+            require(response["ContentLength"] == size and response["ETag"] == etag
+                    and response["LastModified"].replace(microsecond=0) == modified.replace(microsecond=0),
+                    "Un objeto cambió entre el listado y la descarga.")
+            data = stream.read(size + 1)
+        require(len(data) == size, "La descarga no coincide con el tamaño del objeto.")
+        metadata = {name: response[name] for name in METADATA if name in response}
+        if "Expires" in metadata:
+            metadata["Expires"] = metadata["Expires"].isoformat()
+        try:
+            tags = client.get_object_tagging(Bucket=bucket, Key=key)["TagSet"]
+        except ClientError as exc:
+            if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 501:
+                raise
+            tags = None
+            missing_tags += 1
+        entry = {
+            "key": key, "size": size, "etag": etag, "modified": modified.isoformat(),
+            "metadata": metadata, "tags": tags, "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        manifest.update(encode(entry))
+        total += size
+        emit({"object": entry, "data": base64.b64encode(data).decode("ascii")})
+    require(inventory() == before, "El inventario cambió durante la copia; descartando el archivo.")
+    emit({"summary": {"objects": len(before), "bytes": total, "tags_unavailable": missing_tags,
+                      "manifest_sha256": manifest.hexdigest()}})
+
+
+def password(environment, create=False):
+    import gi
+    gi.require_version("Secret", "1")
+    from gi.repository import Secret
+
+    schema = Secret.Schema.new("app.neuroboard.sia", Secret.SchemaFlags.NONE,
+                              {"service": Secret.SchemaAttributeType.STRING})
+    attributes = {"service": f"garage-backup-{environment}"}
+    key = Secret.password_lookup_sync(schema, attributes, None)
+    if not key and create:
+        new_key = secrets.token_hex(32)
+        require(Secret.password_store_sync(
+            schema, attributes, Secret.COLLECTION_DEFAULT, f"SIA Garage backup · {environment}",
+            new_key, None,
+        ), "No se pudo guardar la clave Garage en el llavero.")
+        key = Secret.password_lookup_sync(schema, attributes, None)
+        require(key == new_key, "El llavero no devolvió la clave recién guardada.")
+    require(key is not None and len(key) == 64 and all(ch in "0123456789abcdef" for ch in key),
+            f"No hay una clave válida para Garage {environment} en el llavero.")
+    return key
+
+
+def gpg(key, mode, **kwargs):
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, key.encode("ascii") + b"\n")
+        return subprocess.Popen(
+            ["gpg", "--no-options", "--batch", "--pinentry-mode", "loopback",
+             "--no-symkey-cache", "--passphrase-fd", str(read_fd), *mode],
+            pass_fds=(read_fd,), stderr=subprocess.DEVNULL, **kwargs,
+        )
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)
+
+
+def restore(stream, environment):
+    header = json.loads(stream.readline())
+    require(header["format"] == FORMAT and header["environment"] == environment,
+            "El formato o el ambiente del archivo no coinciden.")
+    destination = sqlite3.connect(":memory:")
+    try:
+        destination.execute("PRAGMA temp_store=MEMORY")
+        destination.execute("CREATE TABLE objects (key TEXT PRIMARY KEY, entry BLOB, data BLOB)")
+        for line in stream:
+            record = json.loads(line)
+            if "summary" in record:
+                summary = record["summary"]
+                require(stream.read(1) == b"", "El archivo contiene datos después del manifiesto.")
+                break
+            entry = record["object"]
+            data = base64.b64decode(record["data"], validate=True)
+            destination.execute("INSERT INTO objects VALUES (?, ?, ?)",
+                                (entry["key"], encode(entry), data))
+        else:
+            raise BackupError("Falta el manifiesto final.")
+        destination.commit()
+        manifest = hashlib.sha256()
+        count = total = missing_tags = 0
+        for encoded_entry, data in destination.execute("SELECT entry, data FROM objects ORDER BY key"):
+            entry = json.loads(encoded_entry)
+            require(len(data) == entry["size"] and hashlib.sha256(data).hexdigest() == entry["sha256"],
+                    "El objeto recuperado no coincide con el original.")
+            manifest.update(encoded_entry)
+            count += 1
+            total += len(data)
+            missing_tags += entry["tags"] is None
+        require(summary == {"objects": count, "bytes": total, "tags_unavailable": missing_tags,
+                            "manifest_sha256": manifest.hexdigest()},
+                "La recuperación no coincide con el manifiesto.")
+        return summary
+    finally:
+        destination.close()
+
+
+def verify(path, environment, key):
+    with path.open("rb") as archive:
+        with gpg(key, ["--decrypt"], stdin=archive, stdout=subprocess.PIPE) as decrypt:
+            try:
+                summary = restore(decrypt.stdout, environment)
+            except BaseException:
+                decrypt.kill()
+                raise
+            require(decrypt.wait() == 0, "GPG no pudo autenticar y descifrar la copia.")
+        archive.seek(0)
+        summary["archive_sha256"] = hashlib.file_digest(archive, "sha256").hexdigest()
+    return summary
+
+
+def backup(target, environment, key):
+    prefix, garage = RESOURCES[environment]
+    command = [
+        "ssh", "-i", str(Path.home() / ".ssh/contabo_emprendelab"),
+        "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", f"root@{HOST}",
+        shlex.join(["sh", "-c", REMOTE, "sia-backup", environment, prefix, garage]),
+    ]
+    with NamedTemporaryFile(dir=target.parent, prefix=".partial-") as archive:
+        with Path(__file__).open("rb") as code, subprocess.Popen(
+            command, stdin=code, stdout=subprocess.PIPE,
+        ) as source:
+            try:
+                with gpg(key, ["--symmetric", "--cipher-algo", "AES256"],
+                         stdin=source.stdout, stdout=archive) as encrypt:
+                    source.stdout.close()
+                    encryption_status = encrypt.wait()
+                export_status = source.wait()
+            except BaseException:
+                source.kill()
+                raise
+        require(export_status == encryption_status == 0,
+                f"Falló la copia (exportación={export_status}, GPG={encryption_status}).")
+        os.fsync(archive.fileno())
+        summary = verify(Path(archive.name), environment, key)
+        os.link(archive.name, target)
+        return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("backup", "verify", "export", "export-live", "verify-stream"))
+    parser.add_argument("environment", choices=RESOURCES)
+    parser.add_argument("archive", nargs="?", type=Path)
+    args = parser.parse_args()
+    if (args.action == "verify") != (args.archive is not None):
+        parser.error("Indicar la ruta de copia únicamente para verify.")
+    environment = args.environment
+    if args.action == "export":
+        export(environment)
+        return
+    if args.action == "export-live":
+        with Path(__file__).open("rb") as code:
+            subprocess.run(
+                ["sh", "-c", REMOTE, "sia-backup", environment, *RESOURCES[environment]],
+                stdin=code, check=True,
+            )
+        return
+    if args.action == "verify-stream":
+        summary = restore(sys.stdin.buffer, environment)
+        print(json.dumps({"environment": environment, **summary}, sort_keys=True))
+        return
+    if args.action == "verify":
+        path = args.archive
+        summary = verify(path, environment, password(environment))
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        directory = base / "sia" / "backups" / "garage" / environment
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        require(directory.stat().st_mode & 0o077 == 0, "El directorio de copias debe ser privado.")
+        with (directory / ".lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise BackupError("Ya se está ejecutando una copia para este ambiente.") from exc
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+            path = directory / f"sia-{environment}-{stamp}.jsonl.gpg"
+            summary = backup(path, environment, password(environment, create=True))
+    print(json.dumps({"environment": environment, "archive": str(path), **summary}, sort_keys=True))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except Exception as exc:
+        # Errors from boto/GPG may contain keys, bucket names or request URLs.
+        detail = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
+        print(f"Respaldo Garage: {detail}", file=sys.stderr)
+        sys.exit(1)

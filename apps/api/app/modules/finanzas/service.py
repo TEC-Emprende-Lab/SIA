@@ -586,6 +586,7 @@ async def resolve(
 
 
 async def overview(db: AsyncSession, actor: User) -> list[dict[str, Any]]:
+    from app.core.config import settings
     from app.models.expediente import Entrepreneurship, ProgramCycle, ProgramEnrollment
     from app.modules.seguimiento.policy import has_access
 
@@ -596,6 +597,8 @@ async def overview(db: AsyncSession, actor: User) -> list[dict[str, Any]]:
         .where(ProgramEnrollment.program == "Prototipado")
         .order_by(Entrepreneurship.name, ProgramCycle.id)
     )
+    if settings.excluded_fixture_project_ids:
+        query = query.where(Entrepreneurship.id.not_in(settings.excluded_fixture_project_ids))
     result = []
     for cycle, enrollment, entrepreneurship in (await db.execute(query)).all():
         sc = Scope(cycle.id, entrepreneurship.id, enrollment.program)

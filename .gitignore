@@ -26,6 +26,7 @@ qa/artifacts/
 .env.*
 !.env.example
 *.log
+/.playwright-mcp/
 
 # Operating system files
 .DS_Store

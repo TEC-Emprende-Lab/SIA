@@ -4,14 +4,35 @@
 > este archivo conservan historia y no certifican por sí solas implementación, despliegue
 > ni aceptación funcional.
 
+## Entorno operativo SIA — 2026-12-09
+
+- [x] Fijar Playwright al perfil institucional mediante configuración de proyecto y llavero.
+- [x] Activar y verificar tres identidades aisladas con invitaciones nativas en staging.
+- [x] Validar Prototipado y evidencia privada; registrar UUID de los expedientes sintéticos fuera de Git.
+- [x] Verificar y programar copias cifradas de PostgreSQL en ambos ambientes; restauración aislada de ambas copias comprobada.
+- [x] Verificar y programar copias cifradas de objetos de Garage en ambos ambientes; integridad recuperada en un destino aislado.
+- [x] Programar la segunda capa cifrada de PostgreSQL y Garage en el VPS y recuperar los cuatro archivos fuera del VPS; [alcance y límites](../deploy/coolify/respaldos-sia.md).
+- [x] Probar diagnóstico SSH limitado a staging, túnel, smoke y verificación de roles; documentar el procedimiento.
+- [x] Validar generación, descarga y permisos del PDF en informes sintéticos de staging.
+- [x] Habilitar y volver a verificar Gestor y Emprendedor en producción con Device Trust y contextos separados.
+- [x] Implementar y probar localmente la exclusión reversible por UUID en listados y cartera de Finanzas.
+- [x] Validar la exclusión en staging y promoverla a producción; verificar listado, cartera, PDF y acceso directo.
+- [x] Ensayar la eliminación selectiva en copias aisladas y recuperar el archivo cifrado de preservación. No ejecutar purgas en sistemas activos.
+
+### Promoción autorizada de aplicaciones SIA
+
+- [x] Confirmar respaldos recuperables, árboles Git, contrato, esquema y compatibilidad del worker; identificar imágenes de rollback.
+- [x] Promover en Coolify la imagen de API validada en staging y verificar `/healthz`, `/readyz` y Equipo.
+- [x] Publicar Web de `main` en Coolify y comprobar las versiones activas y los servicios conservados.
+
 ## QA de Prototipado bajo demanda
 
 - [x] Preparar smoke público con Playwright y recorrido de staging con tres roles y datos sintéticos.
 - [x] Agregar ejecución manual y documentar uso, aislamiento y trazabilidad en [QA bajo demanda](../docs/qa-bajo-demanda.md).
 - [x] Smoke: dos pruebas aprobadas por entorno. Suite API con PostgreSQL aislado:
   178 aprobadas, dos omitidas. Suite Web, compilación, contratos e imagen del worker aprobados.
-- [ ] Emitir invitaciones vigentes para las cuentas QA de staging y completar el E2E dos veces.
-  El 2026-12-09 Clerk autenticó las tres cuentas existentes, pero SIA devolvió `403`.
+- [x] Emitir invitaciones de staging, repetir la verificación de las tres
+  sesiones y confirmar los PDF generados por el worker.
 
 ## Lectura de staging y producción — 2026-11-10
 
@@ -928,3 +949,17 @@ Resultado: `visual/prototype/bundle.html` se genera sin recursos externos y func
 - [x] Marcar decisiones de programa no definidas como `TBD`.
 
 Resultado: la documentación se organiza en `00-nucleo-comun`, `01-pre-incubacion`, `02-prototipado` y `03-puesta-en-marcha`. El expediente se conserva entre programas; Pre-incubación queda fuera del primer alcance y los vacíos de canvas, entregables, validaciones y finanzas se mantienen explícitos como `TBD`.
+
+## Retirada selectiva de fixtures de Prototipado
+
+- [x] Revisar el esquema restaurado y las operaciones de retirada admitidas.
+- [x] Generar el plan por UUID y el inventario privado de Garage, cerrando ante escapes.
+- [x] Verificar el manifiesto de staging y los rechazos en la restauración aislada.
+
+Resultado: el manifiesto completo valida Bruma, ReVeta y Nácar en la copia de
+las 20:29 UTC; ambos PDF se verificaron en el respaldo cifrado de Garage.
+Las seis revocaciones nativas se ensayaron en la restauración aislada. El plan
+admite ambos ambientes y los tipos `document` e `identity`. La eliminación
+se ensayó con `ROLLBACK` en las dos restauraciones sin modificar entornos vivos.
+La consulta institucional de un archivo retirado sigue pendiente. Véase
+[Retirada selectiva de fixtures SIA](../docs/limpieza-fixtures-sia.md).

@@ -6,6 +6,13 @@ Plataforma de gestión de incubación de Catalitec / TEC Emprende Lab.
 
 El sistema centraliza el seguimiento de proyectos incubados, sus objetivos, actividades, evidencias, reuniones, minutas, finanzas y compras, documentos, chat y alertas.
 
+**Entrada operativa para cualquier agente:** leer [Operación para agentes](docs/operacion-agentes-sia.md).
+Desde la raíz del repositorio, ejecutar `scripts/sia-ops smoke` y
+`scripts/sia-ops verify staging` (o `production`, según la tarea).
+El lanzador de Playwright usa el perfil **TEC Emprende Lab (`Profile 8`)** y funciona
+con OpenCode, Codex local o directamente con `scripts/sia-ops browser-mcp` por stdio.
+Inventariar los datos sintéticos por UUID. Para retirar un caso, usar `scripts/sia-ops retirement-plan AMBIENTE COPIA`; conservar auditoría y no seleccionar registros por nombre. La carga en producción, los despliegues y la retirada requieren el alcance explícito de la tarea.
+
 ## Documentación obligatoria
 
 Antes de modificar código, revisar:

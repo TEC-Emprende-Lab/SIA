@@ -1,0 +1,30 @@
+#!/bin/sh
+# Stream only the PostgreSQL database currently configured for this SIA API.
+set -eu
+
+environment=${1:-}
+case "$environment" in
+    staging) prefix=f1nfyvhw74o1qqcwqbeorgf3; container=97j3gci0c2zfiijtslxz5rd7 ;;
+    production) prefix=evs5rurmjql3l0arm6yxezbw; container=u8lyw5vf1unyhumoa8zgq55n ;;
+    *) exit 2 ;;
+esac
+
+api=$(docker ps --filter "name=$prefix" --format '{{.Names}}' | grep "^$prefix-")
+case "$api" in
+    ''|*[!a-zA-Z0-9_.-]*) exit 1 ;;
+esac
+target=$(docker exec "$api" .venv/bin/python -c '
+import sys
+from urllib.parse import urlsplit
+from app.core.config import settings
+
+url = urlsplit(settings.database_url)
+if settings.environment != sys.argv[1] or url.hostname != sys.argv[2]:
+    sys.exit("La API no apunta al PostgreSQL esperado.")
+print(url.path.removeprefix("/"))
+' "$environment" "$container")
+test -n "$target"
+docker exec "$container" sh -c '
+    export PGOPTIONS="-c default_transaction_read_only=on -c lock_timeout=5000"
+    exec pg_dump --format=custom --no-owner --no-acl -U "$POSTGRES_USER" --dbname="$1"
+' backup "$target"
