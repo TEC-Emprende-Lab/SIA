@@ -1,0 +1,5 @@
+[mcp_servers.sia_playwright]
+command = "/usr/bin/python3"
+args = ["scripts/sia-playwright-mcp.py"]
+env_vars = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+startup_timeout_sec = 25

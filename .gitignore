@@ -24,6 +24,7 @@ infra/.data/
 .env.*
 !.env.example
 *.log
+/.playwright-mcp/
 
 # Operating system files
 .DS_Store

@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+host=85.239.246.184
+key="$HOME/.ssh/contabo_emprendelab"
+admin=(ssh -i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o BatchMode=yes "root@$host")
+command_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+config="${XDG_CONFIG_HOME:-$HOME/.config}/sia"
+if [[ -z "${SIA_QA_DIR:-}" ]]; then
+  SIA_QA_DIR="$command_directory/.."
+  if [[ ! -f "$SIA_QA_DIR/playwright.config.mjs" || ! -d "$SIA_QA_DIR/node_modules/@playwright/test" ]]; then
+    SIA_QA_DIR="$HOME/.local/share/sia-qa"
+  fi
+fi
+export SIA_QA_DIR
+
+load_staging_identities() {
+  if [[ "$(stat -c '%a:%u' "$config/staging-browser.env")" != "600:$UID" ]]; then
+    printf 'El archivo local de identidades debe ser privado y pertenecer al operador.\n' >&2
+    return 2
+  fi
+  set -a
+  source "$config/staging-browser.env"
+  set +a
+  unset SIA_TEST_COORDINATOR_PASSWORD SIA_TEST_MANAGER_PASSWORD SIA_TEST_ENTREPRENEUR_PASSWORD
+}
+
+case "${1:-}" in
+  browser-mcp)
+    exec /usr/bin/python3 "$command_directory/sia-playwright-mcp.py"
+    ;;
+  tunnel)
+    if ! curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:18000/login; then
+      ssh -i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 \
+        -o BatchMode=yes -o ExitOnForwardFailure=yes -fN -L 127.0.0.1:18000:127.0.0.1:8000 "root@$host"
+      curl -fsS --max-time 8 -o /dev/null http://127.0.0.1:18000/login
+    fi
+    printf 'Coolify: http://localhost:18000\n'
+    ;;
+  smoke)
+    for origin in https://sia.dev.neuroboard.app https://sia.neuroboard.app; do
+      curl -fsS --max-time 8 -o /dev/null -w '%{url_effective} HTTP %{http_code}\n' "$origin/api/health"
+    done
+    gh api repos/TEC-Emprende-Lab/SIA --jq '{default_branch, pull: .permissions.pull}'
+    ;;
+  status)
+    environment="${2:-staging}"
+    case "$environment" in staging|production) ;; *) exit 2 ;; esac
+    ssh -i "$HOME/.ssh/sia_staging_observer" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+      -o ConnectTimeout=8 -o BatchMode=yes "sia-staging-observer@$host" "status $environment"
+    ;;
+  session)
+    exec timeout 50s /usr/bin/python3 "$command_directory/sia_browser.py" "${2:-staging}"
+    ;;
+  verify)
+    environment="${2:-staging}"
+    "$command_directory/sia-ops" status "$environment"
+    "$command_directory/sia-ops" session "$environment"
+    ;;
+  backup)
+    environment="${2:-}"
+    case "$environment" in staging|production) ;; *) exit 2 ;; esac
+    "$command_directory/sia-backup-postgres" "$environment"
+    exec /usr/bin/python3 "$command_directory/sia-backup-garage" backup "$environment"
+    ;;
+  retirement-plan)
+    environment="${2:-}"
+    case "$environment" in
+      staging) manifest=fixtures-prototipado-2026-12-09.jsonl ;;
+      production) manifest=fixtures-production-prototipado-2026-12-09.jsonl ;;
+      *) exit 2 ;;
+    esac
+    exec "$command_directory/sia-plan-fixture-retirement" --environment "$environment" \
+      "$config/$manifest" "${@:3}"
+    ;;
+  role)
+    umask 077
+    case "${2:-staging}" in
+      staging)
+        load_staging_identities
+        exec node "$command_directory/sia-role-staging.mjs" "${3:-}" "${4:-}"
+        ;;
+      production)
+        if [[ "${3:-}" == Coordinadora ]]; then
+          exec "$command_directory/sia-ops" session production
+        fi
+        exec /usr/bin/python3 "$command_directory/sia_role_production.py" "${3:-}" "${4:-}"
+        ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  roles)
+    umask 077
+    case "${2:-staging}" in
+      production)
+        exec /usr/bin/python3 "$command_directory/sia-verify-production-roles.py" "${@:3}"
+        ;;
+      staging) ;;
+      *) exit 2 ;;
+    esac
+    load_staging_identities
+    export SIA_QA_TARGET=staging SIA_FIXTURE_VERIFY=1
+    export SIA_FIXTURE_MANIFEST="$config/fixtures-prototipado-2026-12-09.jsonl"
+    data="${XDG_DATA_HOME:-$HOME/.local/share}/sia"
+    export PLAYWRIGHT_HTML_OUTPUT_DIR="$data/playwright-report"
+    exec pnpm --dir "$SIA_QA_DIR" qa:e2e --output="$data/playwright-results"
+    ;;
+  admin)
+    if [[ $# -ne 1 ]]; then
+      printf 'El acceso administrativo se abre como consola interactiva.\n' >&2
+      exit 2
+    fi
+    exec "${admin[@]}"
+    ;;
+  *)
+    printf 'Uso: %s {browser-mcp|tunnel|smoke|status AMBIENTE|session AMBIENTE|verify AMBIENTE|roles AMBIENTE|role AMBIENTE ROL [--open|--accept]|backup AMBIENTE|retirement-plan AMBIENTE COPIA|admin}\n' "$0" >&2
+    exit 2
+    ;;
+esac

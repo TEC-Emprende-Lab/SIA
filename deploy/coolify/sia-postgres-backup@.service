@@ -1,0 +1,8 @@
+[Unit]
+Description=SIA PostgreSQL backup (%i)
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=5min
+ExecStart=%h/Documentos/Emprende/TEAMS2/scripts/sia-backup-postgres %i

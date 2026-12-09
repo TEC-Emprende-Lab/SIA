@@ -6,6 +6,8 @@ SIA centraliza el seguimiento de emprendimientos incubados: objetivos, actividad
 
 **[Producción](https://sia.neuroboard.app)** · **[Dev](https://sia.dev.neuroboard.app)** · [Estado verificable](docs/estado-actual.md) · [Contribuir](CONTRIBUTING.md)
 
+**Agentes autorizados:** empezar por [AGENTS.md](AGENTS.md), que enlaza los accesos, los comandos y los procedimientos de operación.
+
 ## Estado actual
 
 **MVP en curso.** El último paquete incluye Equipo por ámbito, acceso inicial con Google, Bandeja independiente del ciclo, mejoras móviles en Finanzas y calendario de Reuniones por semana o mes. Aún falta validar un ciclo completo antes de operar una cohorte.

@@ -1,0 +1,8 @@
+[Unit]
+Description=SIA Garage backup and restore verification (%i)
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=15min
+ExecStart=/usr/bin/python3 %h/Documentos/Emprende/TEAMS2/scripts/sia-backup-garage backup %i

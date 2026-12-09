@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+environment=${1:-}
+case "$environment" in
+  staging|production) ;;
+  *) exit 2 ;;
+esac
+
+base=/var/lib/sia-backup
+keyring=/etc/sia-backup/gnupg
+scripts=$(dirname -- "$0")
+recipient=$(cat /etc/sia-backup/recipient)
+[[ "$recipient" =~ ^[A-F0-9]{40}$ ]]
+
+exec 9>"$base/.lock"
+flock -w 1200 9
+# Leave space for applications sharing the filesystem. The systemd service
+# also caps each new file at 512 MiB; only unpublished files can be discarded.
+used=$(du -s --block-size=1 "$base" | cut -f1)
+available=$(df -B1 --output=avail "$base" | tail -n 1)
+if (( used > 4 * 1024**3 || available < 10 * 1024**3 )); then
+  echo 'SIA backup: límite de almacenamiento alcanzado; se conservan las copias.' >&2
+  exit 1
+fi
+
+directory="$base/$environment"
+mkdir -p -- "$directory"
+partial=$(mktemp -d "$directory/.partial-XXXXXXXX")
+trap 'rm -f -- "$partial"/{postgresql.pgdump.gpg,garage.jsonl.gpg,SHA256SUMS}; rmdir -- "$partial"' EXIT
+
+encrypt() {
+  gpg --no-options --homedir "$keyring" --batch --no-autostart --no-tty \
+    --lock-never --no-random-seed-file --trust-model always --cipher-algo AES256 \
+    --recipient "$recipient!" --encrypt
+}
+
+if ! sh "$scripts/sia-export-postgres" "$environment" 2>/dev/null |
+    encrypt > "$partial/postgresql.pgdump.gpg"; then
+  echo "SIA backup: falló PostgreSQL ($environment)." >&2
+  exit 1
+fi
+if ! /usr/bin/python3 "$scripts/sia-backup-garage" export-live "$environment" 2>/dev/null |
+    encrypt > "$partial/garage.jsonl.gpg"; then
+  echo "SIA backup: falló Garage ($environment)." >&2
+  exit 1
+fi
+
+(
+  cd "$partial"
+  sha256sum postgresql.pgdump.gpg garage.jsonl.gpg > SHA256SUMS
+  sync postgresql.pgdump.gpg garage.jsonl.gpg SHA256SUMS .
+)
+target="$directory/$(date -u +%Y%m%dT%H%M%S%NZ)"
+# Never overwrite an existing snapshot.
+mv -nT -- "$partial" "$target"
+test ! -d "$partial"
+trap - EXIT
+sync "$directory"
+printf 'SIA backup: %s\n' "$target"
