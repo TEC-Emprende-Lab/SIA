@@ -2,8 +2,8 @@
 
 SIA permite retirar el acceso de Gestor y Emprendedor revocando las asignaciones
 por UUID. La revocación conserva cada asignación, su auditoría y todo el
-expediente. La exclusión por UUID de las vistas globales se implementó en el
-código local; requiere publicar y configurar la API para surtir efecto.
+expediente. La exclusión por UUID está activa en ambos ambientes: un caso en
+staging y los tres casos inventariados en producción. Ver [publicación y rollback](../deploy/coolify/release-filtro-fixtures-sia.md).
 
 ## Excluir de las vistas operativas
 
