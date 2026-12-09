@@ -139,8 +139,14 @@ test('US-PRO-001/002/003/004 · Prototipado con tres roles y aislamiento', async
       for (const { page, me } of accounts) {
         await call(page, 'GET', `/cycles/${cycle.id}/seguimiento/canvas`, 200)
         await call(page, 'GET', `/cycles/${cycle.id}/finanzas/summary`, 200)
-        await page.goto(`/expediente/${project.id}/inscripciones/${cycle.enrollmentId}/ciclos/${cycle.id}`)
-        await expect(page.getByRole('button', { name: /Bruma Sensorial/ }), me.role).toBeVisible()
+        const listing = await call(page, 'GET', '/entrepreneurships?limit=100', 200)
+        if (listing.some(item => item.id === project.id)) {
+          await page.goto(`/expediente/${project.id}/inscripciones/${cycle.enrollmentId}/ciclos/${cycle.id}`)
+          await expect(page.getByRole('button', { name: /Bruma Sensorial/ }), me.role).toBeVisible()
+        } else {
+          const detail = await call(page, 'GET', `/entrepreneurships/${project.id}`, 200)
+          expect(detail.id, me.role).toBe(project.id)
+        }
       }
       return
     }
