@@ -140,6 +140,22 @@ async def expediente_client(db):
         app.dependency_overrides.clear()
 
 
+async def test_exclude_inventoried_fixtures_before_pagination(db, expediente_client, monkeypatch):
+    from app.core.config import settings
+    from app.modules.expediente.service import create_entrepreneurship
+
+    coordinator = await create_user(db, "coord-fixture", "Coordinadora")
+    synthetic = await create_entrepreneurship(db, coordinator, "A Simulación")
+    official = await create_entrepreneurship(db, coordinator, "B Incubación")
+    monkeypatch.setattr(settings, "excluded_fixture_project_ids", frozenset({synthetic.id}))
+    headers = {"Authorization": f"Bearer {token_for(coordinator)}"}
+    listing = await expediente_client.get("/entrepreneurships?limit=1", headers=headers)
+    assert listing.status_code == 200
+    assert [row["id"] for row in listing.json()] == [official.id]
+    detail = await expediente_client.get(f"/entrepreneurships/{synthetic.id}", headers=headers)
+    assert detail.status_code == 200
+
+
 # US-PRO-001 / US-PM-001: registros del ámbito autorizado e historial persistente.
 @pytest.mark.parametrize("role", ["Gestor", "Emprendedor"])
 async def test_cycle_scope_never_grants_siblings_or_parent_mutations(db, expediente_client, role):

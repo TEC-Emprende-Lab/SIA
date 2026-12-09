@@ -491,6 +491,25 @@ async def test_overview_and_session_report_keep_scope(finance):
     assert p["id"] not in report
 
 
+async def test_fixture_exclusion_preserves_direct_finance_access(finance, monkeypatch):
+    from app.core.config import settings
+
+    client, _ = finance
+    await item(client)
+    await item(client, cycle="c2")
+    initial = await client.get("/finanzas/overview")
+    assert {row["cycle_id"] for row in initial.json()} == {"c1", "c2", "sibling"}
+
+    monkeypatch.setattr(settings, "excluded_fixture_project_ids", frozenset({"e1"}))
+    overview = await client.get("/finanzas/overview")
+    assert [row["cycle_id"] for row in overview.json()] == ["c2"]
+    exported = await client.get("/finanzas/report.pdf")
+    assert exported.status_code == 200
+    assert b"Proyecto 1" not in exported.content
+    assert b"Proyecto 2" in exported.content
+    assert (await client.get(f"{BASE}/summary")).status_code == 200
+
+
 async def test_audit_failure_rolls_back_mutation(finance, monkeypatch):
     from app.modules.finanzas import service
 
