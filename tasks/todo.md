@@ -4,6 +4,15 @@
 > este archivo conservan historia y no certifican por sí solas implementación, despliegue
 > ni aceptación funcional.
 
+## QA de Prototipado bajo demanda
+
+- [x] Preparar smoke público con Playwright y recorrido de staging con tres roles y datos sintéticos.
+- [x] Agregar ejecución manual y documentar uso, aislamiento y trazabilidad en [QA bajo demanda](../docs/qa-bajo-demanda.md).
+- [x] Smoke: dos pruebas aprobadas por entorno. Suite API con PostgreSQL aislado:
+  178 aprobadas, dos omitidas. Suite Web, compilación, contratos e imagen del worker aprobados.
+- [ ] Emitir invitaciones vigentes para las cuentas QA de staging y completar el E2E dos veces.
+  El 2026-12-09 Clerk autenticó las tres cuentas existentes, pero SIA devolvió `403`.
+
 ## Lectura de staging y producción — 2026-11-10
 
 Sin cambios de código, reglas ni datos. Referencias: US-PRO-001 y US-PRO-003, y la
