@@ -1,0 +1,66 @@
+name: QA bajo demanda
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Verificación a ejecutar
+        type: choice
+        options: [smoke, e2e]
+        default: smoke
+      target:
+        description: Producción solo admite smoke público
+        type: choice
+        options: [staging, production]
+        default: staging
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sia-qa-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  qa:
+    name: ${{ inputs.mode }} en ${{ inputs.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      QA_MODE: ${{ inputs.mode }}
+      SIA_QA_TARGET: ${{ inputs.target }}
+    steps:
+      - name: Validar destino
+        run: |
+          if [[ "$QA_MODE" == e2e && "$SIA_QA_TARGET" != staging ]]; then
+            echo 'E2E con escritura solo está habilitado en staging.'
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Smoke público
+        if: inputs.mode == 'smoke'
+        run: pnpm qa:smoke
+      - name: Prototipado con tres roles
+        if: inputs.mode == 'e2e'
+        env:
+          SIA_TEST_COORDINATOR_EMAIL: ${{ secrets.SIA_TEST_COORDINATOR_EMAIL }}
+          SIA_TEST_MANAGER_EMAIL: ${{ secrets.SIA_TEST_MANAGER_EMAIL }}
+          SIA_TEST_ENTREPRENEUR_EMAIL: ${{ secrets.SIA_TEST_ENTREPRENEUR_EMAIL }}
+        run: pnpm qa:e2e
+      - name: Guardar reporte del smoke público
+        if: ${{ !cancelled() && inputs.mode == 'smoke' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-${{ inputs.mode }}-${{ inputs.target }}-${{ github.run_attempt }}
+          path: qa/artifacts/report/
+          if-no-files-found: ignore
+          retention-days: 7
