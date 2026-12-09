@@ -25,6 +25,15 @@
 - [x] Promover en Coolify la imagen de API validada en staging y verificar `/healthz`, `/readyz` y Equipo.
 - [x] Publicar Web de `main` en Coolify y comprobar las versiones activas y los servicios conservados.
 
+## QA de Prototipado bajo demanda
+
+- [x] Preparar smoke público con Playwright y recorrido de staging con tres roles y datos sintéticos.
+- [x] Agregar ejecución manual y documentar uso, aislamiento y trazabilidad en [QA bajo demanda](../docs/qa-bajo-demanda.md).
+- [x] Smoke: dos pruebas aprobadas por entorno. Suite API con PostgreSQL aislado:
+  178 aprobadas, dos omitidas. Suite Web, compilación, contratos e imagen del worker aprobados.
+- [x] Emitir invitaciones de staging, repetir la verificación de las tres
+  sesiones y confirmar los PDF generados por el worker.
+
 ## Lectura de staging y producción — 2026-11-10
 
 Sin cambios de código, reglas ni datos. Referencias: US-PRO-001 y US-PRO-003, y la
