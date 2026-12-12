@@ -11,7 +11,7 @@ from alembic.operations import Operations
 from fastapi import Header
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.db.session import get_db
 from app.main import create_app
@@ -52,9 +52,9 @@ def migrate(connection, direction):
 
 
 @pytest.fixture
-async def reports():
+async def reports(isolated_migration_engine):
     url = os.getenv("INFORMES_TEST_DATABASE_URL", "sqlite+aiosqlite:///:memory:")
-    engine = create_async_engine(url)
+    engine = await isolated_migration_engine(url)
     if url.startswith("sqlite"):
 
         @event.listens_for(engine.sync_engine, "connect")
@@ -185,13 +185,8 @@ async def reports():
 
     app.dependency_overrides[get_db] = database
     app.dependency_overrides[get_current_user] = actor
-    try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            yield client, sessions
-    finally:
-        async with engine.begin() as conn:
-            await conn.run_sync(migrate, "downgrade")
-        await engine.dispose()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client, sessions
 
 
 def headers(actor):

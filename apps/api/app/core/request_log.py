@@ -6,6 +6,8 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from app.audit.context import audit_identity
+
 logger = logging.getLogger("sia.request")
 _SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -43,9 +45,11 @@ class RequestLogMiddleware:
                 message = {**message, "headers": headers}
             await send(message)
 
+        token = audit_identity.set(None)
         try:
             await self.app(scope, receive, send_with_id)
         finally:
+            audit_identity.reset(token)
             logger.info(
                 json.dumps(
                     {

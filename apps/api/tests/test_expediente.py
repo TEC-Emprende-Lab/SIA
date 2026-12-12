@@ -660,3 +660,56 @@ async def test_postgres_migration_active_uniqueness_and_history(cycle_scope):
                 await transaction.rollback()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("cycle_scope", [False, True])
+@pytest.mark.parametrize("role", ["Gestor", "Emprendedor"])
+async def test_granted_roles_assignment_team_and_revocation(
+    db, expediente_client, cycle_scope, role
+):
+    from datetime import UTC, datetime
+
+    from app.models.user_role_grant import UserRoleGrant
+    from app.modules.expediente.service import (
+        create_cycle,
+        create_enrollment,
+        create_entrepreneurship,
+    )
+
+    coord = await create_user(db, "grant-coord", "Coordinadora")
+    target = await create_user(db, "grant-target", "Emprendedor" if role == "Gestor" else "Gestor")
+    outsider = await create_user(db, "grant-outsider", "Emprendedor")
+    enterprise = await create_entrepreneurship(db, coord, "Grants")
+    enrollment = await create_enrollment(db, coord, enterprise.id, "Prototipado", datetime.now(UTC))
+    cycle = await create_cycle(db, coord, enrollment, "Grants")
+    path = (
+        f"/entrepreneurships/cycles/{cycle.id}/assignments"
+        if cycle_scope
+        else f"/entrepreneurships/{enterprise.id}/assignments"
+    )
+    headers = {"Authorization": f"Bearer {token_for(coord)}"}
+    payload = {"user_id": target.id, "role": role}
+    outsider_headers = {"Authorization": f"Bearer {token_for(outsider)}"}
+    assert (await expediente_client.post(path, headers=headers, json=payload)).status_code == 400
+    grant = UserRoleGrant(user_id=target.id, role=role)
+    db.add(grant)
+    await db.commit()
+    grant_id = grant.id
+    created = await expediente_client.post(path, headers=headers, json=payload)
+    assert created.status_code == 201
+    assignment_id = created.json()["id"]
+    assert (await expediente_client.post(path, headers=headers, json=payload)).status_code == 409
+    listed = await expediente_client.get(path, headers=headers)
+    assert [row["id"] for row in listed.json()] == [assignment_id]
+    assert (await expediente_client.get(path, headers=outsider_headers)).status_code == 403
+    grant = await db.get(UserRoleGrant, grant_id)
+    grant.revoked_at = datetime.now(UTC)
+    await db.commit()
+    assert (await expediente_client.get(path, headers=headers)).json() == []
+    assert (await expediente_client.post(path, headers=headers, json=payload)).status_code == 400
+    # Revoking a grant never deletes the assignment; a new grant restores its visibility.
+    db.add(UserRoleGrant(user_id=payload["user_id"], role=role))
+    await db.commit()
+    assert [row["id"] for row in (await expediente_client.get(path, headers=headers)).json()] == [
+        assignment_id
+    ]

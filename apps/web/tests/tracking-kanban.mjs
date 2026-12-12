@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -8,7 +9,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import ts from 'typescript'
 
 const require = createRequire(import.meta.url)
-const temporary = await mkdtemp('/tmp/opencode/tracking-kanban-')
+const temporary = await mkdtemp(tmpdir() + '/tracking-kanban-')
 try {
   for (const name of ['seguimiento', 'kanban']) {
     const source = await readFile(new URL(`../app/lib/${name}.ts`, import.meta.url), 'utf8')

@@ -1,6 +1,7 @@
 import type { components } from '@sia/contracts'
 
-export type Me = components['schemas']['MeOut']
+// available_roles lo proporciona la API de grants; los tipos generados aún no lo incluyen.
+export type Me = components['schemas']['MeOut'] & { available_roles: SiaRole[] }
 
 export const SIA_ROLES = ['Coordinadora', 'Gestor', 'Emprendedor'] as const
 
@@ -32,7 +33,12 @@ function isMe(value: unknown): value is Me {
     typeof record.id === 'string' &&
     (record.clerk_user_id === null || typeof record.clerk_user_id === 'string') &&
     typeof record.email === 'string' &&
-    typeof record.role === 'string' &&
+    typeof record.role === 'string' && isSiaRole(record.role) &&
+    Array.isArray(record.available_roles) &&
+    record.available_roles.length > 0 &&
+    record.available_roles.every((role: unknown) => typeof role === 'string' && isSiaRole(role)) &&
+    new Set(record.available_roles).size === record.available_roles.length &&
+    record.available_roles.includes(record.role) &&
     typeof record.created_at === 'string'
   )
 }
@@ -41,6 +47,7 @@ export async function identityFromResponse(
   response: Response,
 ): Promise<Exclude<IdentityState, { status: 'loading' }>> {
   if (response.status === 403) {
+    try { await response.text() } catch { /* La identidad sigue sin autorizarse. */ }
     return { status: 'forbidden' }
   }
   if (!response.ok) {

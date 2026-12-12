@@ -13,5 +13,9 @@ class UserOut(BaseModel):
     created_at: datetime
 
 
-class MeOut(UserOut):
+class UserOutWithRoles(UserOut):
+    available_roles: list[str]
+
+
+class MeOut(UserOutWithRoles):
     pass

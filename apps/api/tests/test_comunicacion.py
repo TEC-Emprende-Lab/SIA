@@ -13,7 +13,7 @@ from fastapi import Header
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.db.session import get_db
 from app.main import create_app
@@ -41,9 +41,9 @@ def migrate(connection, direction):
 
 
 @pytest.fixture
-async def communication():
+async def communication(isolated_migration_engine):
     url = os.getenv("COMUNICACION_TEST_DATABASE_URL", "sqlite+aiosqlite:///:memory:")
-    engine = create_async_engine(url)
+    engine = await isolated_migration_engine(url)
     if url.startswith("sqlite"):
 
         @event.listens_for(engine.sync_engine, "connect")
@@ -98,13 +98,8 @@ async def communication():
 
     app.dependency_overrides[get_db] = database
     app.dependency_overrides[get_current_user] = actor
-    try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            yield client, sessions
-    finally:
-        async with engine.begin() as conn:
-            await conn.run_sync(migrate, "downgrade")
-        await engine.dispose()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client, sessions
 
 
 def headers(actor):
@@ -149,6 +144,108 @@ async def test_standard_shared_channels_are_seeded_once(communication):
         "/channels", json={"entrepreneurship_id": "e1", "name": "Consultas"}
     )
     assert rejected.status_code == 422
+
+
+@pytest.mark.skipif(
+    not os.getenv("COMUNICACION_TEST_DATABASE_URL", "").startswith("postgresql"),
+    reason="Requires PostgreSQL row locks",
+)
+async def test_reciprocal_mentions_with_authenticated_transactions(communication):
+    from app.schemas.comunicacion import MessageCreate
+    from app.security.deps import _request_user
+
+    client, sessions = communication
+    channel_a = (await new_channel(client)).split("/")[-1]
+    channel_b = (await new_channel(client, None)).split("/")[-1]
+    ready = asyncio.Event()
+    arrived = 0
+
+    async def send(actor_id, recipient_id, channel_id):
+        nonlocal arrived
+        async with sessions() as db:
+            actor = await _request_user(db, await db.get(User, actor_id), None)
+            arrived += 1
+            if arrived == 2:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), 5)
+            return await service.create_message(
+                db, actor, channel_id,
+                MessageCreate(content="reciprocal", mentioned_user_ids=[recipient_id]),
+            )
+
+    await asyncio.wait_for(asyncio.gather(
+        send("manager", "founder", channel_a),
+        send("founder", "manager", channel_b),
+    ), 15)
+    async with sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(Message)) == 2
+        assert await db.scalar(select(func.count()).select_from(Notification)) == 2
+
+
+@pytest.mark.skipif(
+    not os.getenv("COMUNICACION_TEST_DATABASE_URL", "").startswith("postgresql"),
+    reason="Requires PostgreSQL transaction locks",
+)
+async def test_auth_grant_revocation_waits_and_then_denies(communication):
+    from fastapi import HTTPException
+
+    from app.models.user_role_grant import UserRoleGrant
+    from app.security.deps import _request_user
+
+    _, sessions = communication
+    async with sessions() as db:
+        db.add(UserRoleGrant(id="test-grant", user_id="manager", role="Coordinadora"))
+        await db.commit()
+    async with sessions() as authorized, sessions() as revoker:
+        actor = await _request_user(authorized, await authorized.get(User, "manager"), "Coordinadora")
+        assert actor.role == "Coordinadora"
+        started = asyncio.Event()
+
+        async def revoke():
+            started.set()
+            await revoker.execute(text(
+                "UPDATE user_role_grants SET revoked_at = CURRENT_TIMESTAMP WHERE id = 'test-grant'"
+            ))
+            await revoker.commit()
+
+        task = asyncio.create_task(revoke())
+        await started.wait()
+        await asyncio.sleep(0.2)
+        assert not task.done()
+        await authorized.commit()
+        await asyncio.wait_for(task, 5)
+    async with sessions() as db:
+        with pytest.raises(HTTPException) as error:
+            await _request_user(db, await db.get(User, "manager"), "Coordinadora")
+        assert error.value.status_code == 403
+
+
+@pytest.mark.skipif(
+    not os.getenv("COMUNICACION_TEST_DATABASE_URL", "").startswith("postgresql"),
+    reason="Requires PostgreSQL transaction locks",
+)
+async def test_concurrent_alert_retries_are_idempotent(communication):
+    _, sessions = communication
+    ready = asyncio.Event()
+    arrived = 0
+
+    async def emit():
+        nonlocal arrived
+        async with sessions() as db:
+            actor = await db.get(User, "manager")
+            arrived += 1
+            if arrived == 2:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), 5)
+            alert = await service.emit_alert(db, actor, "e1", None, "founder", "test", "test", "retry-key")
+            await db.commit()
+            return alert.id
+
+    ids = await asyncio.wait_for(asyncio.gather(emit(), emit()), 10)
+    assert ids[0] == ids[1]
+    async with sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(Alert)) == 1
+        assert await db.scalar(select(func.count()).select_from(Notification)) == 1
 
 
 async def test_shared_channel_uniqueness_preserves_legacy_channels(communication):

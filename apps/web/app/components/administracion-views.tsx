@@ -11,7 +11,7 @@ import { LoadingRows } from './ui/loading-state'
 import { LoadMore } from './load-more'
 import { formatDateTime } from '../lib/expediente'
 import {
-  assignableRoles,
+  assignmentChoices,
   canListUsers,
   canViewTeam,
   INVITATION_PAGE_SIZE,
@@ -24,10 +24,12 @@ import {
   parseInvitation,
   parseInvitationList,
   parseUserList,
+  parseAssignableUserList,
   requestAdmin,
   type ActiveAssignment,
   type Invitation,
   type SiaUser,
+  type AssignableUser,
 } from '../lib/administracion'
 
 type ListState<T> =
@@ -485,8 +487,7 @@ function AssignmentRoster({ path, scope, canManage }: { path: string; scope: Ass
 }
 
 function AssignmentForm({ path, onAssigned }: { path: string; onAssigned: (person: SiaUser) => void }) {
-  const roles = assignableRoles('Coordinadora')
-  const [users, setUsers] = useState<ListState<SiaUser>>({ status: 'loading' })
+  const [users, setUsers] = useState<ListState<AssignableUser>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const [pending, setPending] = useState(false)
   const saving = useRef(false)
@@ -496,7 +497,7 @@ function AssignmentForm({ path, onAssigned }: { path: string; onAssigned: (perso
     let cancelled = false
     async function load() {
       setUsers({ status: 'loading' })
-      const result = await requestAdmin('/api/sia/users', parseUserList)
+      const result = await requestAdmin('/api/sia/users', parseAssignableUserList)
       if (cancelled) {
         return
       }
@@ -510,7 +511,7 @@ function AssignmentForm({ path, onAssigned }: { path: string; onAssigned: (perso
       }
       setUsers({
         status: 'ready',
-        items: result.data.filter((user) => roles.some((role) => role === user.role)),
+        items: result.data,
         complete: true,
       })
     }
@@ -518,7 +519,7 @@ function AssignmentForm({ path, onAssigned }: { path: string; onAssigned: (perso
     return () => {
       cancelled = true
     }
-  }, [attempt, roles])
+  }, [attempt])
 
   async function assign(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -526,9 +527,9 @@ function AssignmentForm({ path, onAssigned }: { path: string; onAssigned: (perso
       return
     }
     const form = event.currentTarget
-    const userId = String(new FormData(form).get('user_id') ?? '')
-    const person = users.items.find((user) => user.id === userId)
-    if (!person) {
+    const choiceId = String(new FormData(form).get('choice') ?? '')
+    const choice = assignmentChoices(users.items).find(({ user, role }) => JSON.stringify([user.id, role]) === choiceId)
+    if (!choice) {
       setError('Elige a una persona.')
       return
     }
@@ -537,7 +538,7 @@ function AssignmentForm({ path, onAssigned }: { path: string; onAssigned: (perso
     setError(null)
     const result = await requestAdmin(path, parseAssignment, {
       method: 'POST',
-      body: { user_id: person.id, role: person.role },
+      body: { user_id: choice.user.id, role: choice.role },
     })
     saving.current = false
     setPending(false)
@@ -546,7 +547,7 @@ function AssignmentForm({ path, onAssigned }: { path: string; onAssigned: (perso
       return
     }
     form.reset()
-    onAssigned(person)
+    onAssigned(choice.user)
   }
 
   if (users.status === 'loading') {
@@ -567,7 +568,7 @@ function AssignmentForm({ path, onAssigned }: { path: string; onAssigned: (perso
     )
   }
 
-  if (users.items.length === 0) {
+  if (assignmentChoices(users.items).length === 0) {
     return (
       <p className={styles.meta}>
         Aún no hay gestores ni emprendedores disponibles. Revisa <Link className={styles.stateLink} href="/invitaciones">Invitaciones</Link>:
@@ -582,11 +583,11 @@ function AssignmentForm({ path, onAssigned }: { path: string; onAssigned: (perso
         <form className={styles.form} onSubmit={(event) => void assign(event)}>
           <label className={extra.field}>
             Persona
-            <select name="user_id" required defaultValue="" disabled={pending}>
+            <select name="choice" required defaultValue="" disabled={pending}>
               <option value="">Elige a una persona</option>
-              {users.items.map((user) => (
-                <option key={user.id} value={user.id}>
-                  {user.email} ({user.role})
+              {assignmentChoices(users.items).map(({ user, role }) => (
+                <option key={JSON.stringify([user.id, role])} value={JSON.stringify([user.id, role])}>
+                  {user.email} ({role})
                 </option>
               ))}
             </select>

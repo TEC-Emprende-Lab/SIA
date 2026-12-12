@@ -13,6 +13,7 @@ import {
   type IdentityState,
   type Me,
 } from '../lib/identity'
+import { initializeRole, installRoleTransport, returnToPrimary, selectedRole, switchRole } from '../lib/role-transport'
 import { canOpenSection, navigationGroups, ROLE_SCOPE, sectionForPath } from '../lib/navigation'
 import styles from './shell.module.css'
 import { SessionHeader } from './session-header'
@@ -130,10 +131,16 @@ export function EmptyState({ title, description }: { title: string; description:
 }
 
 function IdentityStatus({ state }: { state: Exclude<IdentityState, { status: 'loading' | 'ready' }> }) {
+  const [recoveryError, setRecoveryError] = useState('')
   if (state.status === 'forbidden') {
     return (
       <SessionNotice>
         <p>{identityForbiddenMessage()}</p>
+        {selectedRole() && <button className="btn secondary" onClick={() => {
+          if (returnToPrimary()) window.location.replace('/')
+          else setRecoveryError('No se puede cambiar de rol: espera a que terminen las solicitudes. Si una operación quedó incierta, verifica su resultado antes de abrir una pestaña nueva.')
+        }}>Volver al rol principal</button>}
+        {recoveryError && <p role="alert">{recoveryError}</p>}
         <SignOutButton redirectUrl="/sign-in"><button className="btn secondary">Usar otra cuenta</button></SignOutButton>
       </SessionNotice>
     )
@@ -171,10 +178,12 @@ export function WorkspaceHome() {
 }
 
 export function AuthenticatedShell({ children, chrome = true }: { children: ReactNode; chrome?: boolean }) {
-  const { isLoaded, isSignedIn } = useAuth()
+  const { isLoaded, isSignedIn, sessionId } = useAuth()
   const pathname = usePathname()
+  const [roleError, setRoleError] = useState('')
   const [sessionReady, setSessionReady] = useState(false)
   const [state, setState] = useState<IdentityState>({ status: 'loading' })
+  const [loadedSession, setLoadedSession] = useState<string | null | undefined>(undefined)
 
   useEffect(() => {
     setSessionReady(true)
@@ -187,16 +196,21 @@ export function AuthenticatedShell({ children, chrome = true }: { children: Reac
     let cancelled = false
     async function load() {
       try {
+        installRoleTransport()
         const response = await fetch('/api/sia/me')
-        if (cancelled) {
+        const next = await identityFromResponse(response)
+        if (cancelled) return
+        setLoadedSession(sessionId)
+        if (next.status === 'ready' && !initializeRole(next.me.role)) {
+          if (!cancelled) setState({ status: 'error', message: 'No se pudo confirmar el rol activo. Comprueba el almacenamiento de la pestaña y tus permisos.' })
           return
         }
-        const next = await identityFromResponse(response)
         if (!cancelled) {
           setState(next)
         }
       } catch {
         if (!cancelled) {
+          setLoadedSession(sessionId)
           setState({ status: 'error', message: 'No se pudo consultar la identidad SIA.' })
         }
       }
@@ -205,7 +219,7 @@ export function AuthenticatedShell({ children, chrome = true }: { children: Reac
     return () => {
       cancelled = true
     }
-  }, [sessionReady, isLoaded, isSignedIn])
+  }, [sessionReady, isLoaded, isSignedIn, sessionId])
 
   if (!sessionReady || !isLoaded) {
     return <SessionSkeleton label="Cargando sesión…" chrome={chrome} />
@@ -213,7 +227,7 @@ export function AuthenticatedShell({ children, chrome = true }: { children: Reac
   if (!isSignedIn) {
     return <><SessionHeader /><SignedOutNotice /></>
   }
-  if (state.status === 'loading') {
+  if (state.status === 'loading' || loadedSession !== sessionId) {
     return <SessionSkeleton label="Consultando identidad SIA…" chrome={chrome} />
   }
   if (state.status === 'forbidden' || state.status === 'error') {
@@ -225,8 +239,23 @@ export function AuthenticatedShell({ children, chrome = true }: { children: Reac
   const allowed = section === null || canOpenSection(role, section)
   const groups = navigationGroups(role)
 
+  const selector = state.me.available_roles.length > 1 ? (
+    <div>
+      <label htmlFor="active-role">Rol activo</label>{' '}
+      <select id="active-role" value={role} onChange={event => {
+        const next = event.target.value
+        if (!state.me.available_roles.includes(next as typeof state.me.available_roles[number])) return
+        if (switchRole(next)) window.location.replace('/')
+        else setRoleError('No se puede cambiar de rol: espera a que terminen las solicitudes. Si una operación quedó incierta, verifica su resultado antes de abrir una pestaña nueva.')
+      }}>
+        {state.me.available_roles.map(item => <option key={item} value={item}>{item}</option>)}
+      </select>
+      {roleError && <p role="alert">{roleError}</p>}
+    </div>
+  ) : null
+
   if (!chrome) {
-    return <ReadyIdentityContext.Provider value={state.me}>{children}</ReadyIdentityContext.Provider>
+    return <ReadyIdentityContext.Provider value={state.me}>{selector}{children}</ReadyIdentityContext.Provider>
   }
 
   return (
@@ -242,6 +271,7 @@ export function AuthenticatedShell({ children, chrome = true }: { children: Reac
             <div>
               <strong>{state.me.email}</strong>
               <span>{role}</span>
+              {selector}
               {isSiaRole(role) ? <small className={styles.scope}>{ROLE_SCOPE[role]}</small> : null}
             </div>
           </div>

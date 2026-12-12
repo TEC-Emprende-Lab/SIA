@@ -143,6 +143,22 @@ export function parseUserList(value: unknown): SiaUser[] | null {
   return parseList(value, parseUser)
 }
 
+// /users debe incluir los roles vigentes (principal y grants) para cada persona.
+export type AssignableUser = SiaUser & { available_roles: SiaRole[] }
+export function parseAssignableUserList(value: unknown): AssignableUser[] | null {
+  return parseList(value, item => {
+    const user = parseUser(item)
+    if (!user || !isRecord(item) || !Array.isArray(item.available_roles)) return null
+    const roles = item.available_roles
+    if (!roles.length || !roles.every(role => typeof role === 'string' && ['Coordinadora', 'Gestor', 'Emprendedor'].includes(role)) || new Set(roles).size !== roles.length || !roles.includes(user.role)) return null
+    return { ...user, available_roles: roles as SiaRole[] }
+  })
+}
+export function assignmentChoices(users: AssignableUser[]) {
+  const allowed = assignableRoles('Coordinadora')
+  return users.flatMap(user => user.available_roles.filter((role): role is AssignableRole => allowed.some(item => item === role)).map(role => ({ user, role })))
+}
+
 export function parseAssignment(value: unknown): Assignment | null {
   if (!isRecord(value)) {
     return null

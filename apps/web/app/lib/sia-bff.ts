@@ -1,5 +1,7 @@
 import { auth, clerkClient } from '@clerk/nextjs/server'
 import { NextResponse } from 'next/server'
+import { headers } from 'next/headers'
+import { forwardActiveRole } from './active-role-header'
 
 const JWT_TEMPLATE = process.env.CLERK_JWT_TEMPLATE ?? 'sia'
 const EXPECTED_AUD = process.env.SIA_CLERK_AUDIENCE ?? 'sia'
@@ -112,14 +114,14 @@ export async function proxySia(
     const response = await fetch(`${apiBaseUrl()}${apiPath}${init.search}`, {
       method: init.method,
       headers: {
+        ...forwardActiveRole(await headers()),
         Authorization: `Bearer ${bearer.token}`,
         ...(init.body !== undefined ? { 'content-type': 'application/json' } : {}),
       },
       body: init.body,
       cache: 'no-store',
     })
-    const body = await response.arrayBuffer()
-    return new NextResponse(body, {
+    return new NextResponse(response.body, {
       status: response.status,
       headers: {
         'content-type': response.headers.get('content-type') ?? 'application/json',

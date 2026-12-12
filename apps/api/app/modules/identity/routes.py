@@ -1,3 +1,5 @@
+from typing import cast
+
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,21 +10,24 @@ from app.models.user import User
 from app.modules.identity.policy import ensure_can_list_invitations, ensure_can_list_users
 from app.modules.identity.service import create_invitation, list_invitations, list_users
 from app.schemas.invitation import InvitationCreate, InvitationOut
-from app.schemas.user import MeOut, UserOut
-from app.security.deps import get_current_user
+from app.schemas.user import MeOut, UserOut, UserOutWithRoles
+from app.security.deps import RequestUser, get_current_user
 
 router = APIRouter(tags=["identity"])
 
 
 @router.get("/users/me", response_model=MeOut)
-async def get_me(user: User = Depends(get_current_user)) -> User:
-    return user
+async def get_me(user: User = Depends(get_current_user)) -> MeOut:
+    return MeOut(
+        **UserOut.model_validate(user).model_dump(),
+        available_roles=list(cast(RequestUser, user).available_roles),
+    )
 
 
-@router.get("/users", response_model=list[UserOut])
+@router.get("/users", response_model=list[UserOutWithRoles])
 async def get_users(
     user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
-) -> list[User]:
+) -> list[UserOutWithRoles]:
     ensure_can_list_users(user)
     return await list_users(db)
 

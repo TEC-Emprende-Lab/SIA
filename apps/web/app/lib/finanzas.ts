@@ -75,10 +75,28 @@ function validResponse(path: string, value: unknown, cycle: string): boolean {
   return record(value) && value.ok === true
 }
 
+const MAX_FINANCE_PDF_BYTES = 20 * 1024 * 1024
+
 export async function downloadFinancePdf(path: string, filename: string): Promise<void> {
   const response = await fetch(path, { cache: 'no-store' })
-  if (!response.ok || !response.headers.get('content-type')?.includes('application/pdf')) throw new Error('No se pudo generar el reporte financiero.')
-  const url = URL.createObjectURL(await response.blob())
+  if (!response.ok || !response.headers.get('content-type')?.includes('application/pdf') || !response.body) {
+    await response.body?.cancel()
+    throw new Error('No se pudo generar el reporte financiero.')
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array<ArrayBuffer>[] = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > MAX_FINANCE_PDF_BYTES) {
+      await reader.cancel()
+      throw new Error('El reporte financiero supera el límite de 20 MB.')
+    }
+    chunks.push(new Uint8Array(value))
+  }
+  const url = URL.createObjectURL(new Blob(chunks, { type: 'application/pdf' }))
   const anchor = document.createElement('a')
   anchor.href = url; anchor.download = filename; anchor.click()
   URL.revokeObjectURL(url)

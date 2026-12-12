@@ -1,10 +1,11 @@
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
 
-const temporary = await mkdtemp('/tmp/opencode/evidence-folders-')
+const temporary = await mkdtemp(tmpdir() + '/evidence-folders-')
 try {
   const source = await readFile(new URL('../app/lib/evidence-folders.ts', import.meta.url), 'utf8')
   await writeFile(join(temporary, 'folders.mjs'), ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext } }).outputText)

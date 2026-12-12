@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -7,7 +8,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import ts from 'typescript'
 
-const dir = await mkdtemp('/tmp/opencode/finanzas-web-')
+const dir = await mkdtemp(tmpdir() + '/finanzas-web-')
 const originalFetch = globalThis.fetch
 try {
   const source = await readFile(new URL('../app/lib/finanzas.ts', import.meta.url), 'utf8')
@@ -68,7 +69,7 @@ try {
   assert(!sources[0].includes("key={version}"), 'Refreshing must not remount drafts or reset list filters')
   assert(!sources[0].includes('title={!canCreate'), 'Budget guidance must not depend on a tooltip')
   const bff = await readFile(new URL('../app/lib/sia-bff.ts', import.meta.url), 'utf8')
-  assert(bff.includes('await response.arrayBuffer()'))
+  assert(bff.includes('new NextResponse(response.body'))
   console.log('✓ UI carries human review, scoped revisions and manual confirmation; BFF preserves PDF bytes')
 
   const require = createRequire(import.meta.url)

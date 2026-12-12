@@ -14,7 +14,7 @@ from fastapi import Header
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.db.session import get_db
 from app.main import create_app
@@ -45,9 +45,9 @@ def migrate(connection, direction):
 
 
 @pytest.fixture
-async def finance():
+async def finance(isolated_migration_engine):
     url = os.getenv("FINANZAS_TEST_DATABASE_URL", "sqlite+aiosqlite:///:memory:")
-    engine = create_async_engine(url)
+    engine = await isolated_migration_engine(url)
     if url.startswith("sqlite"):
 
         @event.listens_for(engine.sync_engine, "connect")
@@ -124,13 +124,8 @@ async def finance():
     app.dependency_overrides[get_db] = database
     app.dependency_overrides[get_current_user] = actor
     app.dependency_overrides[finance_rate_limit] = unlimited
-    try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            yield client, sessions
-    finally:
-        async with engine.begin() as conn:
-            await conn.run_sync(migrate, "downgrade")
-        await engine.dispose()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client, sessions
 
 
 def headers(actor):

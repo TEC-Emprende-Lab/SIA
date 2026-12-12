@@ -15,6 +15,7 @@ from app.models.expediente import (
     ProgramEnrollment,
 )
 from app.models.user import User
+from app.models.user_role_grant import UserRoleGrant
 from app.modules.expediente.policy import (
     ensure_can_access_cycle,
     ensure_can_access_entrepreneurship,
@@ -228,10 +229,25 @@ async def assign_to_cycle(
 
 
 async def _ensure_user_role(db: AsyncSession, user_id: str, role: str) -> None:
-    user = await db.get(User, user_id)
+    # Share locks are compatible with other requests (including reciprocal
+    # assignments) but serialize changes to the authority until commit.
+    user = await db.scalar(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
     if user is None:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
-    if user.role != role:
+    if user.role != role and not await db.scalar(
+        select(UserRoleGrant.id)
+        .where(
+            UserRoleGrant.user_id == user_id,
+            UserRoleGrant.role == role,
+            UserRoleGrant.revoked_at.is_(None),
+        )
+        .with_for_update(read=True)
+    ):
         raise HTTPException(status_code=400, detail="El rol no coincide con el usuario")
 
 
@@ -340,7 +356,16 @@ async def list_active_assignments(
     rows = await db.execute(
         select(model.id, User.email, model.role, model.created_at)
         .join(User, User.id == model.user_id)
-        .where(belongs_to_scope, model.revoked_at.is_(None), User.role == model.role)
+        .where(
+            belongs_to_scope,
+            model.revoked_at.is_(None),
+            (User.role == model.role)
+            | exists().where(
+                UserRoleGrant.user_id == model.user_id,
+                UserRoleGrant.role == model.role,
+                UserRoleGrant.revoked_at.is_(None),
+            ),
+        )
         .order_by(model.created_at, model.id)
         .limit(limit)
         .offset(offset)

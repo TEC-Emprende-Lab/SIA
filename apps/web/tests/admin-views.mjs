@@ -199,3 +199,13 @@ assert.doesNotMatch(pendingExpediente, /No hay emprendimientos/)
 
 console.log('✓ Bandeja, administración y expediente distinguen carga, error, acceso y ausencia de registros')
 console.log('✓ Marcar como leída muestra el error en la fila y actualiza solo tras la respuesta de la API')
+
+const admin = records.get('../lib/administracion')
+const baseUser = { id: 'u1', clerk_user_id: null, email: 'a@example.com', role: 'Coordinadora', created_at: date }
+assert.equal(admin.parseAssignableUserList([baseUser]), null, 'sin grants no se debe adivinar autorización')
+const granted = admin.parseAssignableUserList([{ ...baseUser, available_roles: ['Coordinadora', 'Gestor', 'Emprendedor'] }])
+assert.deepEqual(admin.assignmentChoices(granted), [
+  { user: granted[0], role: 'Gestor' }, { user: granted[0], role: 'Emprendedor' },
+])
+const limited = admin.parseAssignableUserList([{ ...baseUser, available_roles: ['Coordinadora'] }])
+assert.deepEqual(admin.assignmentChoices(limited), [])

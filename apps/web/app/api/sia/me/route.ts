@@ -1,8 +1,9 @@
 import { NextResponse } from 'next/server'
+import { forwardActiveRole } from '../../../lib/active-role-header'
 
 import { apiBaseUrl, readSiaBearer } from '../../../lib/sia-bff'
 
-export async function GET() {
+export async function GET(request: Request) {
   const bearer = await readSiaBearer()
   if ('response' in bearer) {
     return bearer.response
@@ -11,7 +12,7 @@ export async function GET() {
 
   try {
     const response = await fetch(`${apiBaseUrl()}/users/me`, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { ...forwardActiveRole(request.headers), Authorization: `Bearer ${token}` },
       cache: 'no-store',
     })
     const body = await response.text()

@@ -3,7 +3,7 @@ from typing import Any
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import write_audit
@@ -298,7 +298,7 @@ async def list_channels(
     await policy.scope(db, actor, entrepreneurship_id, cycle_id)
     if cycle_id is None:
         await ensure_standard_channels(db, actor, entrepreneurship_id)
-    return list(
+    channels = list(
         await db.scalars(
             select(Channel)
             .where(Channel.entrepreneurship_id == entrepreneurship_id, Channel.cycle_id == cycle_id)
@@ -307,6 +307,10 @@ async def list_channels(
             .limit(limit)
         )
     )
+    if cycle_id is None:
+        # Seed writes and the authorized read must be one transaction.
+        await db.commit()
+    return channels
 
 
 async def lock_shared_channels(db: AsyncSession, entrepreneurship_id: str) -> None:
@@ -362,7 +366,6 @@ async def ensure_standard_channels(db: AsyncSession, actor: User, entrepreneursh
                 item.id,
                 after={**snapshot(item), "observation": "Canal estándar creado automáticamente"},
             )
-        await db.commit()
     except Exception:
         await db.rollback()
         raise
@@ -538,9 +541,13 @@ async def emit_alert(
     """
     await policy.scope(db, actor, entrepreneurship_id, cycle_id)
     await policy.recipient(db, recipient_id, entrepreneurship_id, cycle_id)
-    # Serialize event ingestion per recipient; retrying a source key produces
-    # one alert/notification even across worker sessions.
-    await db.scalar(select(User).where(User.id == recipient_id).with_for_update())
+    # Serialize ingestion per recipient without conflicting with the user's
+    # authorization row lock. Mention recipients are acquired in sorted order.
+    if db.get_bind().dialect.name == "postgresql":
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"comunicacion:recipient:{recipient_id}"},
+        )
     existing = await db.scalar(select(Alert).where(Alert.source_key == source_key))
     if existing:
         if (existing.entrepreneurship_id, existing.cycle_id, existing.recipient_id) != (

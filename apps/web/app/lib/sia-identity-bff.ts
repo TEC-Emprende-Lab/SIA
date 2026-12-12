@@ -1,4 +1,6 @@
 import { NextResponse } from 'next/server'
+import { headers } from 'next/headers'
+import { forwardActiveRole } from './active-role-header'
 
 import { apiBaseUrl, readSiaBearer } from './sia-bff'
 
@@ -30,6 +32,7 @@ export async function proxyIdentity(
     response = await fetch(`${apiBaseUrl()}${apiPath}${init.search}`, {
       method: init.method,
       headers: {
+        ...forwardActiveRole(await headers()),
         Authorization: `Bearer ${bearer.token}`,
         ...(init.body !== undefined ? { 'content-type': 'application/json' } : {}),
       },

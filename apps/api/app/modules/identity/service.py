@@ -12,8 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.audit.service import write_audit
 from app.core.config import settings
 from app.models.invitation import Invitation
-from app.models.user import User
+from app.models.user import VALID_ROLES, User
+from app.models.user_role_grant import UserRoleGrant
 from app.modules.identity.policy import ensure_can_invite, ensure_can_list_invitations
+from app.schemas.user import UserOut, UserOutWithRoles
 
 
 async def lock_invitation_email(db: AsyncSession, email: str) -> None:
@@ -84,9 +86,25 @@ async def list_invitations(
     return list(result.scalars().all())
 
 
-async def list_users(db: AsyncSession) -> list[User]:
-    result = await db.execute(select(User).order_by(User.created_at))
-    return list(result.scalars().all())
+async def list_users(db: AsyncSession) -> list[UserOutWithRoles]:
+    result = await db.execute(
+        select(User, UserRoleGrant.role)
+        .outerjoin(
+            UserRoleGrant,
+            (UserRoleGrant.user_id == User.id) & (UserRoleGrant.revoked_at.is_(None)),
+        )
+        .order_by(User.created_at, User.id)
+    )
+    users: dict[str, tuple[User, set[str]]] = {}
+    for user, grant_role in result:
+        if user.id not in users:
+            users[user.id] = (user, {user.role} & VALID_ROLES)
+        if grant_role in VALID_ROLES:
+            users[user.id][1].add(grant_role)
+    return [
+        UserOutWithRoles(**UserOut.model_validate(user).model_dump(), available_roles=sorted(roles))
+        for user, roles in users.values()
+    ]
 
 
 async def bootstrap_invitation(db: AsyncSession, email: str, operator: str) -> Invitation:

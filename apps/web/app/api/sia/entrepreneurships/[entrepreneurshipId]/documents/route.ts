@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { forwardActiveRole } from '../../../../../lib/active-role-header'
 
 import { apiBaseUrl, readSiaBearer } from '../../../../../lib/sia-bff'
 
@@ -25,12 +26,14 @@ export async function POST(request: Request, context: RouteContext) {
     const response = await fetch(`${apiBaseUrl()}/entrepreneurships/${entrepreneurshipId}/documents`, {
       method: 'POST',
       headers: {
+        ...forwardActiveRole(request.headers),
         Authorization: `Bearer ${bearer.token}`,
         'content-type': contentType,
       },
-      body: await request.arrayBuffer(),
+      body: request.body,
+      duplex: 'half',
       cache: 'no-store',
-    })
+    } as RequestInit & { duplex: 'half' })
     const body = await response.text()
     return new NextResponse(body, {
       status: response.status,

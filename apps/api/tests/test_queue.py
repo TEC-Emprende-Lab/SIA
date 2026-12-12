@@ -1,9 +1,9 @@
 """Cola de trabajos: idempotencia al encolar, reclamo atómico y reintentos.
 
-Ejecuta las migraciones reales (upgrade/downgrade) sobre SQLite en memoria.
+Ejecuta las migraciones reales de upgrade sobre SQLite en memoria.
 ``QUEUE_TEST_DATABASE_URL`` corre la misma batería en PostgreSQL desechable e
 incluye la prueba de ``FOR UPDATE SKIP LOCKED``. La base debe ser vacía y
-desechable: la migración crea y elimina sus tablas.
+aislado: cada prueba usa y elimina únicamente su propio esquema.
 """
 
 import os
@@ -15,7 +15,7 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import event, func, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models.queue import Job
 from app.queue import service
@@ -31,9 +31,9 @@ def migrate(connection, direction):
 
 
 @pytest.fixture
-async def sessions():
+async def sessions(isolated_migration_engine):
     url = os.getenv("QUEUE_TEST_DATABASE_URL", "sqlite+aiosqlite:///:memory:")
-    engine = create_async_engine(url)
+    engine = await isolated_migration_engine(url)
     if url.startswith("sqlite"):
 
         @event.listens_for(engine.sync_engine, "connect")
@@ -44,9 +44,6 @@ async def sessions():
         await conn.run_sync(migrate, "upgrade")
     maker = async_sessionmaker(engine, expire_on_commit=False)
     yield maker
-    async with engine.begin() as conn:
-        await conn.run_sync(migrate, "downgrade")
-    await engine.dispose()
 
 
 async def test_enqueue_is_idempotent(sessions):

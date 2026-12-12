@@ -43,6 +43,7 @@ from app.models.seguimiento import (
     Validation,
 )
 from app.models.user import User
+from app.models.user_role_grant import UserRoleGrant
 
 __all__ = [
     "BudgetItem",
@@ -78,6 +79,7 @@ __all__ = [
     "Job",
     "TechnicalReport",
     "User",
+    "UserRoleGrant",
     "Entrepreneurship",
     "EntrepreneurshipAssignment",
     "ProgramCycle",
