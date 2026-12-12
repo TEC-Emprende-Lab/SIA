@@ -58,3 +58,66 @@ async def test_readiness_database_failure_is_503(monkeypatch, error):
         assert response.status_code == 503
         assert "private" not in response.text
         assert (await client.get("/healthz")).status_code == 200
+
+
+async def test_readiness_accepts_014_with_embedded_013_heads(monkeypatch):
+    from sqlalchemy import text
+
+    main = import_module("app.main")
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    monkeypatch.setattr(main, "engine", engine)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32))"))
+            await conn.execute(text("INSERT INTO alembic_version VALUES ('014')"))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get("/readyz")
+        assert response.status_code == 200
+        async with engine.connect() as conn:
+            assert (
+                await conn.execute(text("SELECT version_num FROM alembic_version"))
+            ).scalar() == "014"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("db_revisions", "code_heads", "status"),
+    [
+        (["013"], ["013"], 200),
+        (["014"], ["013"], 200),
+        ([], ["013"], 503),
+        (["012"], ["013"], 503),
+        (["015"], ["013"], 503),
+        (["013", "014"], ["013"], 503),
+        (["014", "unexpected"], ["013"], 503),
+        (["014"], ["013", "other"], 503),
+        (["013"], ["014"], 503),
+    ],
+)
+async def test_readiness_revision_allowlist(monkeypatch, db_revisions, code_heads, status):
+    from sqlalchemy import text
+
+    main = import_module("app.main")
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    monkeypatch.setattr(main, "engine", engine)
+
+    class Scripts:
+        def __init__(self, _path):
+            pass
+
+        def get_heads(self):
+            return code_heads
+
+    monkeypatch.setattr(main, "ScriptDirectory", Scripts)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32))"))
+            for revision in db_revisions:
+                await conn.execute(
+                    text("INSERT INTO alembic_version VALUES (:revision)"), {"revision": revision}
+                )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get("/readyz")).status_code == status
+    finally:
+        await engine.dispose()

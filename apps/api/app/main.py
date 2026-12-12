@@ -57,7 +57,8 @@ def create_app() -> FastAPI:
                         str(Path(__file__).resolve().parents[1] / "alembic")
                     ).get_heads()
                 )
-                if revisions != expected:
+                bridge_014 = expected == {"013"} and revisions == {"014"}
+                if revisions != expected and not bridge_014:
                     raise RuntimeError("Database migration required")
         except Exception as exc:
             logging.getLogger(__name__).warning(
